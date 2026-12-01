@@ -19,7 +19,9 @@ The LinkedIn app needs one of two products. Set `LINKEDIN_SCOPE` to match.
 | Product | `LINKEDIN_SCOPE` | Who can sign in |
 |---|---|---|
 | [Member Data Portability API (3rd Party)](https://learn.microsoft.com/en-us/linkedin/dma/member-data-portability/member-data-portability-3rd-party/) | `r_dma_portability_3rd_party` (default) | Any member. LinkedIn grants the product after you verify the app's company page and your business (business email, legal name, address, website and privacy policy). |
-| [Member Data Portability API (Member)](https://learn.microsoft.com/en-us/linkedin/dma/member-data-portability/member-data-portability-member/) | `r_dma_portability_self_serve` | Self-serve, without verification. Add each colleague to the app's team in the LinkedIn developer portal before they sign in. |
+| [Member Data Portability API (Member)](https://learn.microsoft.com/en-us/linkedin/dma/member-data-portability/member-data-portability-member/) | `r_dma_portability_self_serve` | Only the app's sole admin, for their own data. Self-serve, without verification. |
+
+Do not add other admins or owners to a self-serve app. On 2026-12-01, adding two colleagues as owners made LinkedIn refuse every Snapshot and Changelog call for the app with `401 You are not authorized to call this API`, including tokens from LinkedIn's own Token Generator. Access came back within minutes of removing them.
 
 - Add `<PUBLIC_URL>/auth/linkedin/callback` as a redirect URL on the app's Auth tab.
 - Only members in the European Economic Area can give consent.
