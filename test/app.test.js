@@ -43,6 +43,10 @@ function startMock() {
       const known = form.get('token') === ISSUED_TOKEN;
       return json(200, { active: known && !mode.revoked, status: mode.revoked ? 'revoked' : 'active', scope: 'r_dma_portability_3rd_party', auth_type: '3L', authorized_at: 1764590400, expires_at: 1769774400 });
     }
+    if (req.method === 'GET' && url.pathname === '/rest/memberAuthorizations') {
+      if (req.headers.authorization !== `Bearer ${ISSUED_TOKEN}`) return json(401, { message: 'Invalid access token' });
+      return json(200, { elements: [{ memberComplianceAuthorizationKey: { developerApplication: 'urn:li:developerApplication:1', member: 'urn:li:person:x' }, regulatedAt: 1764590400000, memberComplianceScopes: ['DMA'] }] });
+    }
     if (req.method === 'GET' && url.pathname === '/rest/memberSnapshotData') {
       if (mode.hold) await mode.hold;
       if (mode.revoked || req.headers.authorization !== `Bearer ${ISSUED_TOKEN}`) return json(401, { message: 'Invalid access token', status: 401, serviceErrorCode: 65600, code: 'INVALID_ACCESS_TOKEN' });
@@ -411,6 +415,7 @@ describe('linkedin-connections', () => {
       assert.ok(check, 'token check logged');
       const info = JSON.parse(check.slice(check.indexOf(':') + 1));
       assert.deepEqual(info, { active: false, status: 'revoked', scope: 'r_dma_portability_3rd_party', authType: '3L', authorizedAt: '2025-12-01T12:00:00.000Z', expiresAt: '2026-01-30T12:00:00.000Z' });
+      assert.ok(logs.includes(`consent check ${member.id}: {"registered":true,"scopes":["DMA"],"regulatedAt":"2025-12-01T12:00:00.000Z"}`));
       assert.ok(!logs.some((l) => l.includes(ISSUED_TOKEN)), 'token never logged');
       assert.ok(logs.some((l) => l === `member ${member.id} shared access (scope: r_dma_portability_3rd_party)`));
     } finally {

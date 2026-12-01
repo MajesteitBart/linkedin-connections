@@ -74,6 +74,25 @@ export async function exchangeCode({ authBase, clientId, clientSecret, redirectU
   };
 }
 
+// Asks LinkedIn whether the member's DMA consent is registered for this app. For diagnosis.
+export async function memberAuthorization({ apiBase, accessToken }) {
+  const url = new URL('/rest/memberAuthorizations', apiBase);
+  url.search = 'q=memberAndApplication';
+  const res = await fetch(url, {
+    redirect: 'error',
+    signal: AbortSignal.timeout(20_000),
+    headers: { Authorization: `Bearer ${accessToken}`, 'Linkedin-Version': LINKEDIN_VERSION },
+  });
+  const body = await res.json().catch(() => null);
+  if (!res.ok) throw new LinkedInError('authorization_check_failed', res.status, short(body?.message));
+  const element = Array.isArray(body?.elements) ? body.elements[0] : null;
+  return {
+    registered: !!element,
+    scopes: Array.isArray(element?.memberComplianceScopes) ? element.memberComplianceScopes.map(String) : [],
+    regulatedAt: Number.isFinite(element?.regulatedAt) ? new Date(element.regulatedAt).toISOString() : null,
+  };
+}
+
 // Fetches every page of the CONNECTIONS domain.
 // Returns { status: 'not_ready' } when LinkedIn has no data for the member yet.
 // LinkedIn signals the last page with 404 "No data found for this domain and memberId".

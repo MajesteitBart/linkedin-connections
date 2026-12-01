@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { authorizationUrl, exchangeCode, fetchConnections, introspectToken, LinkedInError } from './linkedin.js';
+import { authorizationUrl, exchangeCode, fetchConnections, introspectToken, LinkedInError, memberAuthorization } from './linkedin.js';
 import { createStore } from './store.js';
 import { buildWorkbook } from './xlsx.js';
 import { ADMIN_JS, STYLE_CSS, adminPage, donePage, landingPage, messagePage } from './views.js';
@@ -98,6 +98,12 @@ export function createApp(config, { log = console } = {}) {
       log.error(`token check ${id}: ${JSON.stringify(info)}`);
     } catch (err) {
       log.error(`token check ${id} failed: ${err instanceof LinkedInError ? err.message : err?.name}`);
+    }
+    try {
+      const consent = await memberAuthorization({ apiBase: config.apiBase, accessToken: store.tokenFor(id) });
+      log.error(`consent check ${id}: ${JSON.stringify(consent)}`);
+    } catch (err) {
+      log.error(`consent check ${id} failed: ${err instanceof LinkedInError ? err.message : err?.name}`);
     }
   }
 
