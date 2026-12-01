@@ -71,7 +71,7 @@ export function messagePage({ title, message, retry = true }) {
   );
 }
 
-const STATUS_LABELS = { ready: 'Ready', waiting: 'Waiting for LinkedIn', error: 'Needs new sign-in' };
+const STATUS_LABELS = { ready: 'Ready', waiting: 'Waiting for LinkedIn', error: 'Needs attention' };
 
 function fmtDate(iso) {
   return iso ? new Date(iso).toISOString().slice(0, 10) : '';

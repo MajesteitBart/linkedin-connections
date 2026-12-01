@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { authorizationUrl, exchangeCode, fetchConnections, LinkedInError } from './linkedin.js';
+import { authorizationUrl, exchangeCode, fetchConnections, introspectToken, LinkedInError } from './linkedin.js';
 import { createStore } from './store.js';
 import { buildWorkbook } from './xlsx.js';
 import { ADMIN_JS, STYLE_CSS, adminPage, donePage, landingPage, messagePage } from './views.js';
@@ -72,7 +72,10 @@ export function createApp(config, { log = console } = {}) {
         if (!store.get(id)) return { member: null, outcome: 'missing' };
         const status = err instanceof LinkedInError ? err.status : 0;
         if (status === 401 || status === 403) {
-          const updated = store.update(id, { status: 'error', lastCheckedAt: now, lastError: 'LinkedIn rejected the token. Ask for a new sign-in.' });
+          await logTokenCheck(id);
+          if (!store.get(id)) return { member: null, outcome: 'missing' };
+          const reason = err.detail || 'no reason given';
+          const updated = store.update(id, { status: 'error', lastCheckedAt: now, lastError: `LinkedIn refused access (${status}): ${reason}` });
           return { member: updated, outcome: 'error' };
         }
         const waiting = member.connectionCount == null;
@@ -85,6 +88,16 @@ export function createApp(config, { log = console } = {}) {
       }
     } finally {
       busy.delete(id);
+    }
+  }
+
+  // Logs what LinkedIn says about a refused token (scope, status, dates). Never logs the token.
+  async function logTokenCheck(id) {
+    try {
+      const info = await introspectToken({ authBase: config.authBase, clientId: config.clientId, clientSecret: config.clientSecret, token: store.tokenFor(id) });
+      log.error(`token check ${id}: ${JSON.stringify(info)}`);
+    } catch (err) {
+      log.error(`token check ${id} failed: ${err instanceof LinkedInError ? err.message : err?.name}`);
     }
   }
 
@@ -212,7 +225,7 @@ export function createApp(config, { log = console } = {}) {
       }
 
       const member = store.add({ name: pending.name, accessToken: token.accessToken, expiresAt: token.expiresAt, scope: token.scope });
-      log.info(`member ${member.id} shared access`);
+      log.info(`member ${member.id} shared access (scope: ${token.scope || 'none reported'})`);
       // Fetch in the background so the colleague sees the thanks page right away.
       track(collect(member.id));
       const flash = Buffer.from(JSON.stringify({ name: pending.name })).toString('base64url');

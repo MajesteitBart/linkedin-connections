@@ -35,9 +35,17 @@ function startMock() {
       if (mode.tokenStatus !== 200) return json(mode.tokenStatus, { error: 'invalid_request', error_description: 'authorization code not found' });
       return json(200, { access_token: ISSUED_TOKEN, expires_in: 5184000, scope: 'r_dma_portability_3rd_party' });
     }
+    if (req.method === 'POST' && url.pathname === '/oauth/v2/introspectToken') {
+      let body = '';
+      for await (const c of req) body += c;
+      const form = new URLSearchParams(body);
+      if (form.get('client_secret') !== 'secret-456') return json(401, { error: 'invalid_client' });
+      const known = form.get('token') === ISSUED_TOKEN;
+      return json(200, { active: known && !mode.revoked, status: mode.revoked ? 'revoked' : 'active', scope: 'r_dma_portability_3rd_party', auth_type: '3L', authorized_at: 1764590400, expires_at: 1769774400 });
+    }
     if (req.method === 'GET' && url.pathname === '/rest/memberSnapshotData') {
       if (mode.hold) await mode.hold;
-      if (mode.revoked || req.headers.authorization !== `Bearer ${ISSUED_TOKEN}`) return json(401, { message: 'Invalid access token', status: 401 });
+      if (mode.revoked || req.headers.authorization !== `Bearer ${ISSUED_TOKEN}`) return json(401, { message: 'Invalid access token', status: 401, serviceErrorCode: 65600, code: 'INVALID_ACCESS_TOKEN' });
       if (req.headers['linkedin-version'] !== '202312') return json(426, { code: 'NONEXISTENT_VERSION' });
       assert.equal(url.searchParams.get('domain'), 'CONNECTIONS');
       const start = Number(url.searchParams.get('start') || 0);
@@ -57,6 +65,7 @@ function startMock() {
 let app;
 let base;
 let dataDir;
+const logs = [];
 
 async function startApp() {
   dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lc-test-'));
@@ -71,7 +80,8 @@ async function startApp() {
     LINKEDIN_API_BASE: mockBase,
     RECIPIENT_NAME: 'Bart',
   });
-  app = createApp(config, { log: { info() {}, error() {} } });
+  logs.length = 0;
+  app = createApp(config, { log: { info: (m) => logs.push(m), error: (m) => logs.push(m) } });
   await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve));
   base = `http://127.0.0.1:${app.server.address().port}`;
   config.publicOrigin = base;
@@ -386,7 +396,7 @@ describe('linkedin-connections', () => {
     assert.equal(app.store.loadConnections(member.id).length, 2);
   });
 
-  test('a revoked token marks the member as needing a new sign-in and keeps the data', async () => {
+  test('a refused token shows LinkedIn\'s reason, logs a token check and keeps the data', async () => {
     await signIn('Grace Hopper');
     const [member] = app.store.list();
     mode.revoked = true;
@@ -394,9 +404,15 @@ describe('linkedin-connections', () => {
       const { member: updated, outcome } = await app.collect(member.id);
       assert.equal(outcome, 'error');
       assert.equal(updated.status, 'error');
-      assert.match(updated.lastError, /new sign-in/);
+      assert.equal(updated.lastError, 'LinkedIn refused access (401): Invalid access token / INVALID_ACCESS_TOKEN / 65600');
       assert.equal(updated.connectionCount, 2);
       assert.equal(app.store.loadConnections(member.id).length, 2);
+      const check = logs.find((l) => l.startsWith(`token check ${member.id}:`));
+      assert.ok(check, 'token check logged');
+      const info = JSON.parse(check.slice(check.indexOf(':') + 1));
+      assert.deepEqual(info, { active: false, status: 'revoked', scope: 'r_dma_portability_3rd_party', authType: '3L', authorizedAt: '2025-12-01T12:00:00.000Z', expiresAt: '2026-01-30T12:00:00.000Z' });
+      assert.ok(!logs.some((l) => l.includes(ISSUED_TOKEN)), 'token never logged');
+      assert.ok(logs.some((l) => l === `member ${member.id} shared access (scope: r_dma_portability_3rd_party)`));
     } finally {
       mode.revoked = false;
     }

@@ -10,7 +10,30 @@ export class LinkedInError extends Error {
     super(detail ? `${code} (${status}): ${detail}` : `${code} (${status})`);
     this.code = code;
     this.status = status;
+    this.detail = detail;
   }
+}
+
+// Asks LinkedIn what it knows about a token. Returns only non-secret fields, for diagnosis.
+export async function introspectToken({ authBase, clientId, clientSecret, token }) {
+  const res = await fetch(new URL('/oauth/v2/introspectToken', authBase), {
+    method: 'POST',
+    redirect: 'error',
+    signal: AbortSignal.timeout(20_000),
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+    body: new URLSearchParams({ token, client_id: clientId, client_secret: clientSecret }),
+  });
+  const body = await res.json().catch(() => null);
+  if (!res.ok || !body) throw new LinkedInError('introspect_failed', res.status, short(body?.error_description || body?.error));
+  const time = (s) => (Number.isFinite(Number(s)) && s ? new Date(Number(s) * 1000).toISOString() : null);
+  return {
+    active: body.active === true,
+    status: short(body.status) ?? null,
+    scope: short(body.scope) ?? null,
+    authType: short(body.auth_type) ?? null,
+    authorizedAt: time(body.authorized_at),
+    expiresAt: time(body.expires_at),
+  };
 }
 
 export function authorizationUrl({ authBase, clientId, redirectUri, scope, state }) {
@@ -72,7 +95,10 @@ export async function fetchConnections({ apiBase, accessToken, maxPages = 100 })
     if (res.status === 404 && /no data found/i.test(body?.message ?? '')) {
       return start === 0 ? { status: 'not_ready', rows } : { status: 'ok', rows };
     }
-    if (!res.ok) throw new LinkedInError('snapshot_failed', res.status, short(body?.message));
+    if (!res.ok) {
+      const detail = [body?.message, body?.code, body?.serviceErrorCode].filter((v) => v != null && v !== '').join(' / ');
+      throw new LinkedInError('snapshot_failed', res.status, short(detail));
+    }
     // Only the 404 above ends the list. Anything else unexpected is an error, so a
     // partial list never replaces a complete one.
     const element = Array.isArray(body?.elements) ? body.elements[0] : undefined;
