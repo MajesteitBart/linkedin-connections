@@ -1,11 +1,11 @@
 # LinkedIn connections
 
-A small web app where colleagues sign in with LinkedIn to share their connections list. It uses LinkedIn's Member Data Portability (3rd Party) API and downloads only the `CONNECTIONS` domain.
+A small web app where colleagues sign in with LinkedIn to share their connections list. It uses LinkedIn's Member Data Portability API and downloads only the `CONNECTIONS` domain.
 
 ## How it works
 
 1. A colleague opens the start page, enters their name and clicks "Continue with LinkedIn".
-2. LinkedIn asks them to consent to the `r_dma_portability_3rd_party` scope and sends them back to `/auth/linkedin/callback`.
+2. LinkedIn asks them to consent to the scope in `LINKEDIN_SCOPE` and sends them back to `/auth/linkedin/callback`.
 3. The server exchanges the code for an access token, encrypts the token with AES-256-GCM and stores it in `DATA_DIR`.
 4. The server fetches the `CONNECTIONS` snapshot right away. When LinkedIn has no data yet, the member is marked "Waiting for LinkedIn" and the server checks again every `RETRY_INTERVAL_MINUTES`.
 5. On `/admin` (HTTP basic auth, any username, `ADMIN_PASSWORD`) you see each colleague's status. You can download one list or all lists as Excel, fetch a list again, or delete a colleague's token and data.
@@ -14,8 +14,13 @@ LinkedIn access tokens last 60 days. After that, "Fetch again" fails and the col
 
 ## LinkedIn requirements
 
-- The LinkedIn app needs the **Member Data Portability API (3rd Party)** product. LinkedIn grants it after you verify the app's company page and your business (business email, legal name, address, website and privacy policy). See [Member Data Portability (3rd Party)](https://learn.microsoft.com/en-us/linkedin/dma/member-data-portability/member-data-portability-3rd-party/).
-- The self-serve **Member Data Portability API (Member)** product only covers your own data, so it does not work for colleagues.
+The LinkedIn app needs one of two products. Set `LINKEDIN_SCOPE` to match.
+
+| Product | `LINKEDIN_SCOPE` | Who can sign in |
+|---|---|---|
+| [Member Data Portability API (3rd Party)](https://learn.microsoft.com/en-us/linkedin/dma/member-data-portability/member-data-portability-3rd-party/) | `r_dma_portability_3rd_party` (default) | Any member. LinkedIn grants the product after you verify the app's company page and your business (business email, legal name, address, website and privacy policy). |
+| [Member Data Portability API (Member)](https://learn.microsoft.com/en-us/linkedin/dma/member-data-portability/member-data-portability-member/) | `r_dma_portability_self_serve` | Self-serve, without verification. Add each colleague to the app's team in the LinkedIn developer portal before they sign in. |
+
 - Add `<PUBLIC_URL>/auth/linkedin/callback` as a redirect URL on the app's Auth tab.
 - Only members in the European Economic Area can give consent.
 - The Member Snapshot API only accepts `Linkedin-Version: 202312`.
