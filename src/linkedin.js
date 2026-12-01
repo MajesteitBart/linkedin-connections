@@ -1,6 +1,7 @@
 // LinkedIn OAuth (3-legged) and Member Snapshot API calls.
 // Docs: https://learn.microsoft.com/en-us/linkedin/shared/authentication/authorization-code-flow
 //       https://learn.microsoft.com/en-us/linkedin/dma/member-data-portability/shared/member-snapshot-api
+// No function in this file logs anything, so tokens never reach a log.
 
 // The Member Snapshot API only accepts this version; others fail with 426.
 export const LINKEDIN_VERSION = '202312';
@@ -12,28 +13,6 @@ export class LinkedInError extends Error {
     this.status = status;
     this.detail = detail;
   }
-}
-
-// Asks LinkedIn what it knows about a token. Returns only non-secret fields, for diagnosis.
-export async function introspectToken({ authBase, clientId, clientSecret, token }) {
-  const res = await fetch(new URL('/oauth/v2/introspectToken', authBase), {
-    method: 'POST',
-    redirect: 'error',
-    signal: AbortSignal.timeout(20_000),
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
-    body: new URLSearchParams({ token, client_id: clientId, client_secret: clientSecret }),
-  });
-  const body = await res.json().catch(() => null);
-  if (!res.ok || !body) throw new LinkedInError('introspect_failed', res.status, short(body?.error_description || body?.error));
-  const time = (s) => (Number.isFinite(Number(s)) && s ? new Date(Number(s) * 1000).toISOString() : null);
-  return {
-    active: body.active === true,
-    status: short(body.status) ?? null,
-    scope: short(body.scope) ?? null,
-    authType: short(body.auth_type) ?? null,
-    authorizedAt: time(body.authorized_at),
-    expiresAt: time(body.expires_at),
-  };
 }
 
 export function authorizationUrl({ authBase, clientId, redirectUri, scope, state }) {
@@ -63,7 +42,7 @@ export async function exchangeCode({ authBase, clientId, clientSecret, redirectU
     }),
   });
   const body = await res.json().catch(() => null);
-  if (!res.ok || typeof body?.access_token !== 'string') {
+  if (!res.ok || typeof body?.access_token !== 'string' || !body.access_token) {
     throw new LinkedInError('token_exchange_failed', res.status, short(body?.error_description || body?.error));
   }
   const expiresIn = Number(body.expires_in);
@@ -74,23 +53,21 @@ export async function exchangeCode({ authBase, clientId, clientSecret, redirectU
   };
 }
 
-// Asks LinkedIn whether the member's DMA consent is registered for this app. For diagnosis.
-export async function memberAuthorization({ apiBase, accessToken }) {
-  const url = new URL('/rest/memberAuthorizations', apiBase);
-  url.search = 'q=memberAndApplication';
-  const res = await fetch(url, {
-    redirect: 'error',
-    signal: AbortSignal.timeout(20_000),
-    headers: { Authorization: `Bearer ${accessToken}`, 'Linkedin-Version': LINKEDIN_VERSION },
-  });
-  const body = await res.json().catch(() => null);
-  if (!res.ok) throw new LinkedInError('authorization_check_failed', res.status, short(body?.message));
-  const element = Array.isArray(body?.elements) ? body.elements[0] : null;
-  return {
-    registered: !!element,
-    scopes: Array.isArray(element?.memberComplianceScopes) ? element.memberComplianceScopes.map(String) : [],
-    regulatedAt: Number.isFinite(element?.regulatedAt) ? new Date(element.regulatedAt).toISOString() : null,
-  };
+// Asks LinkedIn to revoke an access token. Best effort: never throws.
+export async function revokeToken({ authBase, clientId, clientSecret, token }) {
+  try {
+    const res = await fetch(new URL('/oauth/v2/revoke', authBase), {
+      method: 'POST',
+      redirect: 'error',
+      signal: AbortSignal.timeout(10_000),
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ token, client_id: clientId, client_secret: clientSecret }),
+    });
+    await res.arrayBuffer().catch(() => null);
+    return { ok: res.ok, status: res.status };
+  } catch {
+    return { ok: false, status: 0 };
+  }
 }
 
 // Fetches every page of the CONNECTIONS domain.
@@ -119,7 +96,7 @@ export async function fetchConnections({ apiBase, accessToken, maxPages = 100 })
       throw new LinkedInError('snapshot_failed', res.status, short(detail));
     }
     // Only the 404 above ends the list. Anything else unexpected is an error, so a
-    // partial list never replaces a complete one.
+    // partial list is never presented as complete.
     const element = Array.isArray(body?.elements) ? body.elements[0] : undefined;
     if (!element || !Array.isArray(element.snapshotData)) {
       throw new LinkedInError('malformed_response', res.status, `page ${start}`);

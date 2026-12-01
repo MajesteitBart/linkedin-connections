@@ -2,17 +2,19 @@ FROM node:24-alpine
 
 ENV NODE_ENV=production \
     HOST=0.0.0.0 \
-    PORT=8787 \
-    DATA_DIR=/data
+    PORT=8787
 
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev && npm cache clean --force
 COPY src ./src
 
-RUN mkdir -p /data && chown node:node /data
+# Declared after the dependency layers so a new commit does not rebuild them.
+ARG SOURCE_COMMIT
+ENV SOURCE_COMMIT=$SOURCE_COMMIT
+
+# The app writes nothing to disk, so the container can run with --read-only.
 USER node
-VOLUME ["/data"]
 EXPOSE 8787
 
 HEALTHCHECK --interval=30s --timeout=5s --retries=3 \

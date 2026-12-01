@@ -24,13 +24,24 @@ export function profileLink(value) {
   return null;
 }
 
-// sets: [{ sharedBy, rows }]. Adds a "Shared by" column when withSharedBy is true.
-export async function buildWorkbook(sets, { withSharedBy = false } = {}) {
+// The fields the connections page previews. URL and email stay in the Excel file only.
+export function previewRow(r) {
+  const connectedOn = parseConnectedOn(r?.['Connected On']);
+  return {
+    firstName: text(r?.['First Name']),
+    lastName: text(r?.['Last Name']),
+    company: text(r?.['Company']),
+    position: text(r?.['Position']),
+    connectedOn: connectedOn ? connectedOn.toISOString().slice(0, 10) : text(r?.['Connected On']),
+  };
+}
+
+// rows: LinkedIn CONNECTIONS snapshot rows. Returns the .xlsx file as a Buffer, built in memory.
+export async function buildWorkbook(rows) {
   const wb = new ExcelJS.Workbook();
   wb.created = new Date();
   const ws = wb.addWorksheet('Connections', { views: [{ state: 'frozen', ySplit: 1 }] });
   ws.columns = [
-    ...(withSharedBy ? [{ header: 'Shared by', key: 'sharedBy', width: 22 }] : []),
     { header: 'First Name', key: 'first', width: 18 },
     { header: 'Last Name', key: 'last', width: 22 },
     { header: 'Company', key: 'company', width: 32 },
@@ -41,22 +52,19 @@ export async function buildWorkbook(sets, { withSharedBy = false } = {}) {
   ];
   ws.getRow(1).font = { bold: true };
 
-  for (const { sharedBy, rows } of sets) {
-    for (const r of rows) {
-      const url = text(r['URL']);
-      const link = profileLink(url);
-      ws.addRow({
-        sharedBy,
-        first: text(r['First Name']),
-        last: text(r['Last Name']),
-        company: text(r['Company']),
-        position: text(r['Position']),
-        connectedOn: parseConnectedOn(r['Connected On']) ?? text(r['Connected On']),
-        email: text(r['Email Address']),
-        // Only link to LinkedIn profiles; anything else stays plain text.
-        url: link ? { text: url, hyperlink: link } : url,
-      });
-    }
+  for (const r of rows) {
+    const url = text(r['URL']);
+    const link = profileLink(url);
+    ws.addRow({
+      first: text(r['First Name']),
+      last: text(r['Last Name']),
+      company: text(r['Company']),
+      position: text(r['Position']),
+      connectedOn: parseConnectedOn(r['Connected On']) ?? text(r['Connected On']),
+      email: text(r['Email Address']),
+      // Only link to LinkedIn profiles; anything else stays plain text.
+      url: link ? { text: url, hyperlink: link } : url,
+    });
   }
   ws.autoFilter = { from: { row: 1, column: 1 }, to: { row: 1, column: ws.columns.length } };
   return Buffer.from(await wb.xlsx.writeBuffer());

@@ -1,128 +1,217 @@
-// End-to-end tests against a mock LinkedIn (OAuth + Member Snapshot API).
+// Tests for every route against a mock LinkedIn (OAuth, token revocation and Member Snapshot API).
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
-import os from 'node:os';
+import net from 'node:net';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { after, afterEach, before, beforeEach, describe, test } from 'node:test';
 import ExcelJS from 'exceljs';
-import { createApp, loadConfig } from '../src/server.js';
+import * as linkedin from '../src/linkedin.js';
+import { createApp, loadConfig, openSession, openState, sealSession, sealState } from '../src/server.js';
 
-const ADMIN_PASSWORD = 'correct-horse-battery-staple';
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const CLIENT_ID = 'client-123';
+const CLIENT_SECRET = 'secret-456-' + crypto.randomBytes(6).toString('hex');
+const PERMITTED_SERVICES = 'https://www.linkedin.com/mypreferences/d/data-sharing-for-permitted-services';
+const DEFAULT_REPO = 'https://github.com/MajesteitBart/linkedin-connections';
+const today = () => new Date().toISOString().slice(0, 10);
+
 const FAKE_ROWS = [
   { 'First Name': 'Ada', 'Last Name': 'Lovelace', Company: 'Analytical Engines', Position: ' Analyst', 'Connected On': '28 Nov 2026', URL: 'https://www.linkedin.com/in/ada-example', 'Email Address': '' },
   { 'First Name': 'Alan', 'Last Name': 'Turing', Company: 'Bletchley', Position: 'Researcher', 'Connected On': '03 Oct 2009', URL: 'https://www.linkedin.com/in/alan-example', 'Email Address': 'alan@example.com' },
 ];
+const MANY_ROWS = Array.from({ length: 12 }, (_, i) => ({
+  'First Name': `First${i}`,
+  'Last Name': `Last${i}`,
+  Company: 'Example Corp',
+  Position: 'Engineer',
+  'Connected On': i === 2 ? 'sometime in 2020' : `${String(i + 1).padStart(2, '0')} Jan 2025`,
+  URL: `https://www.linkedin.com/in/example-${i}`,
+  'Email Address': '',
+}));
 
-// Mock LinkedIn. `mode.data` controls the snapshot response.
-const mode = { data: 'ready', tokenStatus: 200, revoked: false, hold: null, lastTokenRequest: null };
-const ISSUED_TOKEN = 'mock-access-token-' + crypto.randomBytes(8).toString('hex');
+// ---------------------------------------------------------------------------
+// Mock LinkedIn. `mode` controls its answers; `requests` records what it received.
+const mode = {};
+const requests = [];
+const issued = new Set();
+const revoked = new Set();
+function resetMode() {
+  Object.assign(mode, { data: 'ready', tokenStatus: 200, expiresIn: 5184000, tokenValue: null, revoke: 'ok', holdToken: null });
+  requests.length = 0;
+}
+resetMode();
+
 let mock;
 let mockBase;
 
 function startMock() {
   mock = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://mock');
-    const json = (status, body) => {
+    const send = (status, body) => {
       res.writeHead(status, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify(body));
+      res.end(body === undefined ? '' : JSON.stringify(body));
     };
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    const form = new URLSearchParams(raw);
+    requests.push({ method: req.method, path: url.pathname, query: url.searchParams, headers: req.headers, form });
+
     if (req.method === 'POST' && url.pathname === '/oauth/v2/accessToken') {
-      let body = '';
-      for await (const c of req) body += c;
-      mode.lastTokenRequest = new URLSearchParams(body);
-      if (mode.tokenStatus !== 200) return json(mode.tokenStatus, { error: 'invalid_request', error_description: 'authorization code not found' });
-      return json(200, { access_token: ISSUED_TOKEN, expires_in: 5184000, scope: 'r_dma_portability_3rd_party' });
+      if (mode.holdToken) await mode.holdToken;
+      if (mode.tokenStatus !== 200) return send(mode.tokenStatus, { error: 'invalid_request', error_description: 'authorization code not found' });
+      const token = mode.tokenValue ?? `mock-token-${crypto.randomBytes(12).toString('hex')}`;
+      issued.add(token);
+      return send(200, { access_token: token, expires_in: mode.expiresIn, scope: 'r_dma_portability_3rd_party' });
     }
-    if (req.method === 'POST' && url.pathname === '/oauth/v2/introspectToken') {
-      let body = '';
-      for await (const c of req) body += c;
-      const form = new URLSearchParams(body);
-      if (form.get('client_secret') !== 'secret-456') return json(401, { error: 'invalid_client' });
-      const known = form.get('token') === ISSUED_TOKEN;
-      return json(200, { active: known && !mode.revoked, status: mode.revoked ? 'revoked' : 'active', scope: 'r_dma_portability_3rd_party', auth_type: '3L', authorized_at: 1764590400, expires_at: 1769774400 });
-    }
-    if (req.method === 'GET' && url.pathname === '/rest/memberAuthorizations') {
-      if (req.headers.authorization !== `Bearer ${ISSUED_TOKEN}`) return json(401, { message: 'Invalid access token' });
-      return json(200, { elements: [{ memberComplianceAuthorizationKey: { developerApplication: 'urn:li:developerApplication:1', member: 'urn:li:person:x' }, regulatedAt: 1764590400000, memberComplianceScopes: ['DMA'] }] });
+    if (req.method === 'POST' && url.pathname === '/oauth/v2/revoke') {
+      if (mode.revoke === 'drop') return req.socket.destroy();
+      if (mode.revoke === 'fail') return send(400, { error: 'invalid_request' });
+      if (form.get('client_id') !== CLIENT_ID || form.get('client_secret') !== CLIENT_SECRET) return send(401, { error: 'invalid_client' });
+      if (!issued.has(form.get('token'))) return send(400, { error: 'invalid_token' });
+      revoked.add(form.get('token'));
+      return send(200);
     }
     if (req.method === 'GET' && url.pathname === '/rest/memberSnapshotData') {
-      if (mode.hold) await mode.hold;
-      if (mode.revoked || req.headers.authorization !== `Bearer ${ISSUED_TOKEN}`) return json(401, { message: 'Invalid access token', status: 401, serviceErrorCode: 65600, code: 'INVALID_ACCESS_TOKEN' });
-      if (req.headers['linkedin-version'] !== '202312') return json(426, { code: 'NONEXISTENT_VERSION' });
-      assert.equal(url.searchParams.get('domain'), 'CONNECTIONS');
-      const start = Number(url.searchParams.get('start') || 0);
-      if (mode.data === 'not_ready' || start > 1) return json(404, { message: 'No data found for this domain and memberId.', status: 404 });
-      if (mode.data === 'malformed' && start === 1) {
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        return res.end('<html>gateway hiccup</html>');
+      if (mode.data === 'drop') return req.socket.destroy();
+      const token = (req.headers.authorization || '').replace(/^Bearer /, '');
+      if (!issued.has(token) || revoked.has(token) || mode.data === 'unauthorized') {
+        return send(401, { message: 'Invalid access token', status: 401, serviceErrorCode: 65600, code: 'INVALID_ACCESS_TOKEN' });
       }
-      // Two pages to exercise pagination.
-      return json(200, { paging: { start, count: 10, links: [], total: 1 }, elements: [{ snapshotDomain: 'CONNECTIONS', snapshotData: [FAKE_ROWS[start]] }] });
+      if (mode.data === 'forbidden') return send(403, { message: 'Not enough permissions to access: memberSnapshotData', status: 403 });
+      if (mode.data === 'server_error') return send(500, { message: 'Internal Server Error', status: 500 });
+      if (req.headers['linkedin-version'] !== '202312') return send(426, { code: 'NONEXISTENT_VERSION' });
+      if (url.searchParams.get('domain') !== 'CONNECTIONS') return send(400, { message: 'wrong domain' });
+      const start = Number(url.searchParams.get('start') || 0);
+      const noData = () => send(404, { message: 'No data found for this domain and memberId.', status: 404 });
+      const page = (rows) => send(200, { paging: { start, count: 10, links: [] }, elements: [{ snapshotDomain: 'CONNECTIONS', snapshotData: rows }] });
+      switch (mode.data) {
+        case 'not_ready':
+          return noData();
+        case 'empty':
+          return start === 0 ? page([]) : noData();
+        case 'many':
+          return start < 2 ? page(MANY_ROWS.slice(start * 6, start * 6 + 6)) : noData();
+        case 'malformed':
+          if (start === 1) {
+            res.writeHead(200, { 'Content-Type': 'text/html' });
+            return res.end('<html>gateway hiccup</html>');
+          }
+          return page([FAKE_ROWS[0]]);
+        default:
+          return start < FAKE_ROWS.length ? page([FAKE_ROWS[start]]) : noData();
+      }
     }
-    json(404, { message: 'mock: unknown route' });
+    send(404, { message: 'mock: unknown route' });
   });
   return new Promise((resolve) => mock.listen(0, '127.0.0.1', resolve));
 }
 
-let app;
-let base;
-let dataDir;
-const logs = [];
+// ---------------------------------------------------------------------------
+// App helpers.
+async function freePort() {
+  const probe = net.createServer();
+  await new Promise((resolve) => probe.listen(0, '127.0.0.1', resolve));
+  const { port } = probe.address();
+  await new Promise((resolve) => probe.close(resolve));
+  return port;
+}
 
-async function startApp() {
-  dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lc-test-'));
-  const config = loadConfig({
-    LINKEDIN_CLIENT_ID: 'client-123',
-    LINKEDIN_CLIENT_SECRET: 'secret-456',
-    PUBLIC_URL: 'http://127.0.0.1:1', // replaced below once the port is known
-    ADMIN_PASSWORD,
-    TOKEN_ENCRYPTION_KEY: crypto.randomBytes(32).toString('base64'),
-    DATA_DIR: dataDir,
+function baseEnv(publicUrl) {
+  return {
+    LINKEDIN_CLIENT_ID: CLIENT_ID,
+    LINKEDIN_CLIENT_SECRET: CLIENT_SECRET,
+    PUBLIC_URL: publicUrl,
     LINKEDIN_AUTH_BASE: mockBase,
     LINKEDIN_API_BASE: mockBase,
-    RECIPIENT_NAME: 'Bart',
-  });
-  logs.length = 0;
-  app = createApp(config, { log: { info: (m) => logs.push(m), error: (m) => logs.push(m) } });
-  await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve));
-  base = `http://127.0.0.1:${app.server.address().port}`;
-  config.publicOrigin = base;
-  config.redirectUri = `${base}/auth/linkedin/callback`;
+  };
 }
 
-const adminAuth = { Authorization: 'Basic ' + Buffer.from(`admin:${ADMIN_PASSWORD}`).toString('base64') };
+const apps = [];
+async function startApp(env = {}, { now } = {}) {
+  const port = await freePort();
+  const base = `http://127.0.0.1:${port}`;
+  const config = loadConfig({ ...baseEnv(base), ...env });
+  const logs = [];
+  const app = createApp(config, { log: { info: (m) => logs.push(String(m)), error: (m) => logs.push(String(m)) }, ...(now ? { now } : {}) });
+  await new Promise((resolve) => app.server.listen(port, '127.0.0.1', resolve));
+  const a = {
+    ...app,
+    base,
+    config,
+    logs,
+    async stop() {
+      app.server.closeAllConnections();
+      await new Promise((resolve) => app.server.close(resolve));
+    },
+  };
+  apps.push(a);
+  return a;
+}
 
-async function startFlow(name) {
-  const res = await fetch(`${base}/start`, {
-    method: 'POST',
-    redirect: 'manual',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded', Origin: base },
-    body: new URLSearchParams({ name }),
-  });
+const setCookies = (res) => res.headers.getSetCookie();
+function cookieValue(res, name) {
+  const c = setCookies(res).find((v) => v.startsWith(`${name}=`));
+  return c === undefined ? undefined : c.slice(name.length + 1, c.indexOf(';'));
+}
+const CLEAR_SESSION = 'lc_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax';
+const clearState = (id) => `lc_state_${id}=; Path=/auth; Max-Age=0; HttpOnly; SameSite=Lax`;
+const CLEAR_NOTICE = 'lc_notice=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax';
+
+function post(a, pathname, headers = { Origin: a.config.publicOrigin }) {
+  return fetch(`${a.base}${pathname}`, { method: 'POST', redirect: 'manual', headers: { 'Content-Type': 'application/x-www-form-urlencoded', ...headers }, body: '' });
+}
+
+async function beginSignIn(a) {
+  const res = await post(a, '/start');
   assert.equal(res.status, 303);
   const location = new URL(res.headers.get('location'));
-  const setCookie = res.headers.get('set-cookie');
-  const state = /lc_state=([^;]+)/.exec(setCookie)[1];
-  return { location, state, cookie: `lc_state=${state}` };
+  const state = location.searchParams.get('state');
+  const id = state.split('.')[0];
+  const cookieName = `lc_state_${id}`;
+  const sealed = cookieValue(res, cookieName);
+  assert.ok(sealed, 'state cookie set');
+  return { res, location, state, id, cookieName, cookie: `${cookieName}=${sealed}`, sealed };
 }
 
-async function callback(params, cookie) {
-  return fetch(`${base}/auth/linkedin/callback?${new URLSearchParams(params)}`, { redirect: 'manual', headers: cookie ? { Cookie: cookie } : {} });
+function callback(a, params, cookie) {
+  return fetch(`${a.base}/auth/linkedin/callback?${new URLSearchParams(params)}`, { redirect: 'manual', headers: cookie ? { Cookie: cookie } : {} });
 }
 
-async function signIn(name) {
-  const { state, cookie } = await startFlow(name);
-  const res = await callback({ code: 'auth-code', state }, cookie);
+async function signIn(a) {
+  const { state, cookie } = await beginSignIn(a);
+  const res = await callback(a, { code: 'auth-code', state }, cookie);
   assert.equal(res.status, 303);
-  assert.equal(res.headers.get('location'), '/done');
-  const done = /lc_done=([^;]+)/.exec(res.headers.get('set-cookie'))[1];
-  const page = await fetch(`${base}/done`, { headers: { Cookie: `lc_done=${done}` } });
-  const text = await page.text();
-  await app.idle(); // the connections fetch runs in the background
-  return text;
+  assert.equal(res.headers.get('location'), '/connections');
+  const value = cookieValue(res, 'lc_session');
+  assert.ok(value, 'session cookie set');
+  const token = [...issued].at(-1);
+  return { cookie: `lc_session=${value}`, value, token, res };
 }
+
+function get(a, pathname, cookie, headers = {}) {
+  return fetch(`${a.base}${pathname}`, { redirect: 'manual', headers: { ...(cookie ? { Cookie: cookie } : {}), ...headers } });
+}
+
+// Node's fetch always sends Sec-Fetch-Mode: cors, so navigations use http.request.
+function navigate(a, pathname, cookie) {
+  return new Promise((resolve, reject) => {
+    const req = http.request(`${a.base}${pathname}`, { headers: { 'Sec-Fetch-Mode': 'navigate', ...(cookie ? { Cookie: cookie } : {}) } }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks).toString('utf8') }));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+const snapshotRequests = () => requests.filter((r) => r.path === '/rest/memberSnapshotData');
+const revokeRequests = () => requests.filter((r) => r.path === '/oauth/v2/revoke');
+const tokenRequests = () => requests.filter((r) => r.path === '/oauth/v2/accessToken');
 
 before(async () => {
   await startMock();
@@ -134,292 +223,888 @@ after(() => {
   mock.close();
 });
 
-describe('linkedin-connections', () => {
-  beforeEach(async () => {
-    mode.data = 'ready';
-    mode.tokenStatus = 200;
-    await startApp();
+beforeEach(() => resetMode());
+
+// Every test: no log line may contain an access token or the client secret.
+afterEach(async () => {
+  const stopped = apps.splice(0);
+  await Promise.all(stopped.map((a) => a.stop()));
+  const secrets = [...issued, CLIENT_SECRET];
+  for (const line of stopped.flatMap((a) => a.logs)) {
+    for (const secret of secrets) assert.ok(!line.includes(secret), `log line leaks a secret: ${line.slice(0, 40)}...`);
+  }
+});
+
+// ---------------------------------------------------------------------------
+describe('configuration', () => {
+  const minimal = { LINKEDIN_CLIENT_ID: 'id', LINKEDIN_CLIENT_SECRET: 'secret', PUBLIC_URL: 'https://connections.example.com' };
+
+  test('requires the LinkedIn client and the public URL', () => {
+    assert.throws(() => loadConfig({}), /Missing environment variables: LINKEDIN_CLIENT_ID, LINKEDIN_CLIENT_SECRET, PUBLIC_URL/);
+    assert.throws(() => loadConfig({ ...minimal, PUBLIC_URL: '' }), /PUBLIC_URL/);
   });
 
-  afterEach(async () => {
-    await app.idle();
-    app.server.closeAllConnections();
-    await new Promise((resolve) => app.server.close(resolve));
-    fs.rmSync(dataDir, { recursive: true, force: true });
+  test('uses defaults for everything optional', () => {
+    const config = loadConfig(minimal);
+    assert.equal(config.publicOrigin, 'https://connections.example.com');
+    assert.equal(config.redirectUri, 'https://connections.example.com/auth/linkedin/callback');
+    assert.equal(config.secureCookies, true);
+    assert.equal(config.scope, 'r_dma_portability_3rd_party');
+    assert.equal(config.host, '127.0.0.1');
+    assert.equal(config.port, 8787);
+    assert.equal(config.authBase, 'https://www.linkedin.com');
+    assert.equal(config.apiBase, 'https://api.linkedin.com');
+    assert.equal(config.repoUrl, DEFAULT_REPO);
+    assert.equal(config.commitSha, null);
   });
 
-  test('landing page has the name form and security headers', async () => {
-    const res = await fetch(base);
+  test('ignores variables from older deploys', () => {
+    const config = loadConfig({
+      ...minimal,
+      ADMIN_PASSWORD: 'short',
+      TOKEN_ENCRYPTION_KEY: 'not base64 at all',
+      DATA_DIR: '/data',
+      RECIPIENT_NAME: 'Bart',
+      RETRY_INTERVAL_MINUTES: 'often',
+    });
+    assert.deepEqual(Object.keys(config).sort(), ['apiBase', 'authBase', 'clientId', 'clientSecret', 'commitSha', 'host', 'port', 'publicOrigin', 'redirectUri', 'repoUrl', 'scope', 'secureCookies']);
+  });
+
+  test('accepts only http and https URLs', () => {
+    for (const bad of ['javascript:alert(1)', 'ftp://example.com/repo', 'not a url', 'data:text/html,hi']) {
+      assert.throws(() => loadConfig({ ...minimal, REPO_URL: bad }), /REPO_URL must be an http or https URL/);
+    }
+    assert.throws(() => loadConfig({ ...minimal, PUBLIC_URL: 'ftp://example.com' }), /PUBLIC_URL must be an http or https URL/);
+    assert.throws(() => loadConfig({ ...minimal, LINKEDIN_AUTH_BASE: 'file:///etc' }), /LINKEDIN_AUTH_BASE/);
+    assert.equal(loadConfig({ ...minimal, REPO_URL: 'https://example.com/fork/' }).repoUrl, 'https://example.com/fork');
+    assert.equal(loadConfig({ ...minimal, PUBLIC_URL: 'http://localhost:8787' }).secureCookies, false);
+  });
+
+  test('accepts a commit SHA only when it looks like one', () => {
+    const sha = 'ABCDEF0123456789abcdef0123456789abcdef01';
+    assert.equal(loadConfig({ ...minimal, SOURCE_COMMIT: sha }).commitSha, sha.toLowerCase());
+    assert.equal(loadConfig({ ...minimal, COMMIT_SHA: 'abc1234' }).commitSha, 'abc1234');
+    assert.equal(loadConfig({ ...minimal, SOURCE_COMMIT: 'HEAD', COMMIT_SHA: 'abc1234' }).commitSha, 'abc1234');
+    for (const bad of ['HEAD', 'abc12', `${sha}0`, 'abc1234; rm -rf', 'ghijklm']) {
+      assert.equal(loadConfig({ ...minimal, SOURCE_COMMIT: bad }).commitSha, null, bad);
+    }
+  });
+
+  test('rejects an invalid port', () => {
+    assert.throws(() => loadConfig({ ...minimal, PORT: 'eighty' }), /PORT/);
+    assert.throws(() => loadConfig({ ...minimal, PORT: '70000' }), /PORT/);
+    assert.equal(loadConfig({ ...minimal, PORT: '3000' }).port, 3000);
+  });
+});
+
+describe('session encryption', () => {
+  const key = crypto.randomBytes(32);
+
+  test('seals as base64url iv.tag.data with a 12-byte IV and no readable token', () => {
+    const sealed = sealSession(key, { t: 'secret-token-value', e: 1767225600000 });
+    const parts = sealed.split('.');
+    assert.equal(parts.length, 3);
+    for (const p of parts) assert.match(p, /^[A-Za-z0-9_-]+$/);
+    assert.equal(Buffer.from(parts[0], 'base64url').length, 12);
+    assert.equal(Buffer.from(parts[1], 'base64url').length, 16);
+    assert.ok(!sealed.includes('secret-token-value'));
+    assert.ok(!Buffer.from(parts[2], 'base64url').toString('latin1').includes('secret-token-value'));
+    assert.deepEqual(openSession(key, sealed), { t: 'secret-token-value', e: 1767225600000 });
+    assert.notEqual(sealSession(key, { t: 'x', e: null }), sealSession(key, { t: 'x', e: null }), 'fresh IV every time');
+  });
+
+  test('refuses tampered, foreign and malformed values', () => {
+    const sealed = sealSession(key, { t: 'token', e: null });
+    const [iv, tag, data] = sealed.split('.');
+    const flip = (s) => (s[0] === 'A' ? 'B' : 'A') + s.slice(1);
+    assert.equal(openSession(key, [iv, tag, flip(data)].join('.')), null);
+    assert.equal(openSession(key, [iv, flip(tag), data].join('.')), null);
+    assert.equal(openSession(key, [flip(iv), tag, data].join('.')), null);
+    assert.equal(openSession(crypto.randomBytes(32), sealed), null, 'another key');
+    for (const bad of ['', 'abc', 'a.b', 'a.b.c', `${sealed}.x`, '%%%.%%%.%%%']) assert.equal(openSession(key, bad), null, bad);
+    assert.equal(openSession(key, sealSession(key, { x: 1 })), null, 'missing token');
+    assert.equal(openSession(key, sealSession(key, { t: '', e: null })), null, 'empty token');
+    assert.equal(openSession(key, sealSession(key, { t: 'x', e: 'tomorrow' })), null, 'bad expiry');
+  });
+
+  test('state encryption validates format and rejects tampering', () => {
+    const sealed = sealState(key, { s: 'state-value', e: 1767225600000 });
+    assert.ok(!sealed.includes('state-value'));
+    assert.deepEqual(openState(key, sealed), { s: 'state-value', e: 1767225600000 });
+    assert.equal(openState(crypto.randomBytes(32), sealed), null, 'another key');
+    assert.equal(openSession(key, sealed), null, 'state payload is not a valid session');
+    assert.equal(openState(key, sealState(key, { s: '', e: 123 })), null, 'empty state');
+    assert.equal(openState(key, sealState(key, { s: 'ok', e: null })), null, 'missing expiry');
+  });
+});
+
+describe('pages and headers', () => {
+  test('landing page explains the data handling and has one sign-in button', async () => {
+    const a = await startApp();
+    const res = await get(a, '/');
     assert.equal(res.status, 200);
-    assert.match(res.headers.get('content-security-policy'), /default-src 'none'/);
+    assert.equal(res.headers.get('content-type'), 'text/html; charset=utf-8');
     const body = await res.text();
-    assert.match(body, /Share your LinkedIn connections with Bart/);
-    assert.match(body, /name="name"/);
+    assert.match(body, /<h1>Export your LinkedIn connections<\/h1>/);
+    assert.match(body, /<form method="post" action="\/start" class="start" data-busy-label="Redirecting to LinkedIn...">/);
+    assert.match(body, /<button type="submit" class="button primary">Continue with LinkedIn<\/button>/);
+    assert.equal((body.match(/button primary/g) || []).length, 1, 'one primary action');
+    assert.doesNotMatch(body, /<input/, 'no name field');
+    assert.match(body, /How your data is handled/);
+    assert.match(body, /encrypted browser-session cookie/);
+    assert.match(body, /no database, no file storage and no admin panel/);
+    assert.match(body, /This app only requests your connections/);
+    assert.match(body, /European Economic Area/);
+    assert.ok(body.includes(`href="${PERMITTED_SERVICES}"`));
+    assert.ok(body.includes(`href="${DEFAULT_REPO}"`));
+    assert.match(body, /<script src="\/app.js" defer><\/script>/);
+    assert.doesNotMatch(body, /class="notice"/);
   });
 
-  test('empty name shows an error and does not redirect', async () => {
-    const res = await fetch(`${base}/start`, { method: 'POST', redirect: 'manual', headers: { 'Content-Type': 'application/x-www-form-urlencoded', Origin: base }, body: 'name=%20%20' });
-    assert.equal(res.status, 400);
-    assert.match(await res.text(), /Enter your name/);
+  test('every response carries the security headers', async () => {
+    const a = await startApp();
+    const expectedCsp = `default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; img-src 'self'; form-action 'self' ${mockBase}; frame-ancestors 'none'; base-uri 'none'`;
+    const { cookie } = await signIn(a);
+    const responses = [
+      await get(a, '/'),
+      await get(a, '/style.css'),
+      await get(a, '/app.js'),
+      await get(a, '/healthz'),
+      await get(a, '/admin'),
+      await get(a, '/connections', cookie),
+      await get(a, '/api/connections', cookie),
+      await get(a, '/connections.xlsx', cookie),
+      await post(a, '/start', { Origin: 'https://evil.example' }),
+    ];
+    for (const res of responses) {
+      assert.equal(res.headers.get('content-security-policy'), expectedCsp, res.url);
+      assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
+      assert.equal(res.headers.get('referrer-policy'), 'same-origin');
+      assert.equal(res.headers.get('x-frame-options'), 'DENY');
+      await res.arrayBuffer();
+    }
   });
 
-  test('another site cannot start a sign-in', async () => {
-    const res = await fetch(`${base}/start`, {
-      method: 'POST',
-      redirect: 'manual',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded', Origin: 'https://evil.example', 'Sec-Fetch-Site': 'cross-site' },
-      body: 'name=Mallory',
-    });
-    assert.equal(res.status, 403);
-    assert.equal(res.headers.get('set-cookie'), null);
-    assert.equal(res.headers.get('location'), null);
+  test('dynamic responses are no-store and static assets are no-cache with an ETag', async () => {
+    const a = await startApp();
+    const { cookie } = await signIn(a);
+    for (const [pathname, c] of [['/', null], ['/healthz', null], ['/connections', cookie], ['/api/connections', cookie], ['/connections.xlsx', cookie], ['/nope', null]]) {
+      const res = await get(a, pathname, c);
+      assert.equal(res.headers.get('cache-control'), 'no-store', pathname);
+      await res.arrayBuffer();
+    }
+    const css = await get(a, '/style.css');
+    assert.equal(css.status, 200);
+    assert.equal(css.headers.get('content-type'), 'text/css; charset=utf-8');
+    assert.equal(css.headers.get('cache-control'), 'no-cache');
+    assert.match(await css.text(), /prefers-color-scheme: dark/);
+    const js = await get(a, '/app.js');
+    assert.equal(js.headers.get('content-type'), 'text/javascript; charset=utf-8');
+    assert.equal(js.headers.get('cache-control'), 'no-cache');
+    const source = await js.text();
+    assert.doesNotThrow(() => new Function(source), 'app.js parses');
+    const again = await get(a, '/app.js', null, { 'If-None-Match': js.headers.get('etag') });
+    assert.equal(again.status, 304);
+    const health = await get(a, '/healthz');
+    assert.equal(health.status, 200);
+    assert.equal(await health.text(), 'ok');
   });
 
-  test('start redirects to LinkedIn with the 3rd party scope and a state cookie', async () => {
-    const { location, state } = await startFlow('Grace Hopper');
+  test('notices come only from a one-shot signed cookie and never from the query string', async () => {
+    const a = await startApp();
+    for (const q of ['revoked', 'signed_out', 'expired', encodeURIComponent('<script>alert(1)</script>'), '']) {
+      const body = await (await get(a, `/?notice=${q}`)).text();
+      assert.doesNotMatch(body, /class="notice"/, q);
+      assert.doesNotMatch(body, /alert\(1\)/);
+    }
+
+    // Revoked notice from POST /sign-out is shown once and cleared immediately.
+    const first = await signIn(a);
+    const out1 = await post(a, '/sign-out', { Origin: a.base, Cookie: first.cookie });
+    const notice1 = cookieValue(out1, 'lc_notice');
+    assert.ok(notice1);
+    const page1 = await get(a, '/', `lc_notice=${notice1}`);
+    assert.deepEqual(setCookies(page1), [CLEAR_NOTICE]);
+    assert.match(await page1.text(), /<p class="notice" role="status">You are signed out. Your session cookie is cleared and LinkedIn revoked the access token.<\/p>/);
+
+    // Failed revocation produces the signed_out notice with Permitted Services link.
+    const second = await signIn(a);
+    mode.revoke = 'fail';
+    const out2 = await post(a, '/sign-out', { Origin: a.base, Cookie: second.cookie });
+    const notice2 = cookieValue(out2, 'lc_notice');
+    const page2 = await get(a, '/', `lc_notice=${notice2}`);
+    const body2 = await page2.text();
+    assert.match(body2, /You are signed out and your session cookie is cleared/);
+    assert.ok(body2.includes(`<a href="${PERMITTED_SERVICES}">`));
+
+    // Stale session redirect sets expired notice; forged/tampered notice cookie is ignored and cleared.
+    const stale = await get(a, '/connections', 'lc_session=stale');
+    const notice3 = cookieValue(stale, 'lc_notice');
+    const page3 = await get(a, '/', `lc_notice=${notice3}`);
+    assert.match(await page3.text(), /Your session has ended/);
+
+    const forged = await get(a, '/', 'lc_notice=forged');
+    assert.deepEqual(setCookies(forged), [CLEAR_NOTICE]);
+    assert.doesNotMatch(await forged.text(), /class="notice"/);
+  });
+
+  test('admin pages and unknown paths are 404', async () => {
+    const a = await startApp();
+    for (const [method, pathname] of [
+      ['GET', '/admin'],
+      ['GET', '/admin/all.xlsx'],
+      ['POST', '/admin/members/00000000-0000-0000-0000-000000000000/delete'],
+      ['GET', '/done'],
+      ['GET', '/start'],
+      ['GET', '/sign-out'],
+      ['POST', '/connections'],
+      ['GET', '/nope'],
+    ]) {
+      const res = await fetch(`${a.base}${pathname}`, { method, redirect: 'manual', headers: { Origin: a.base } });
+      assert.equal(res.status, 404, `${method} ${pathname}`);
+      assert.match(await res.text(), /Page not found/);
+    }
+  });
+
+  test('the footer links to the repository and, when known, the exact commit', async () => {
+    const plain = await startApp();
+    const body = await (await get(plain, '/')).text();
+    assert.ok(body.includes(`<a href="${DEFAULT_REPO}">Open-source on GitHub</a>`));
+    assert.doesNotMatch(body, /Commit /);
+
+    const sha = '0123456789abcdef0123456789abcdef01234567';
+    const pinned = await startApp({ SOURCE_COMMIT: sha, REPO_URL: 'https://github.com/example/fork/' });
+    const { cookie } = await signIn(pinned);
+    for (const page of [await get(pinned, '/'), await get(pinned, '/connections', cookie), await get(pinned, '/missing')]) {
+      const html = await page.text();
+      assert.ok(html.includes('<a href="https://github.com/example/fork">Open-source on GitHub</a>'));
+      assert.ok(html.includes(`<a href="https://github.com/example/fork/commit/${sha}">Commit 0123456</a>`));
+    }
+  });
+
+  test('pages, styles, scripts and docs use no em dashes or curly quotes', async () => {
+    const a = await startApp({ SOURCE_COMMIT: 'abcdef1' });
+    const { cookie } = await signIn(a);
+    const { state, cookie: stateCookie } = await beginSignIn(a);
+    const texts = [
+      await (await get(a, '/')).text(),
+      await (await get(a, '/?notice=revoked')).text(),
+      await (await get(a, '/?notice=signed_out')).text(),
+      await (await get(a, '/?notice=expired')).text(),
+      await (await get(a, '/connections', cookie)).text(),
+      await (await get(a, '/style.css')).text(),
+      await (await get(a, '/app.js')).text(),
+      await (await get(a, '/missing')).text(),
+      await (await callback(a, { error: 'user_cancelled_authorize', state }, stateCookie)).text(),
+      await (await callback(a, { code: 'x', state: 'forged' }, 'lc_state=forged')).text(),
+      fs.readFileSync(path.join(root, 'README.md'), 'utf8'),
+      ...fs.readdirSync(path.join(root, 'src')).map((f) => fs.readFileSync(path.join(root, 'src', f), 'utf8')),
+    ];
+    for (const text of texts) {
+      assert.doesNotMatch(text, /[–—]/, 'no en or em dashes');
+      assert.doesNotMatch(text, /[‘’“”]/, 'straight quotes only');
+    }
+  });
+});
+
+describe('POST /start', () => {
+  test('redirects to LinkedIn with the configured scope and an encrypted per-attempt state cookie', async () => {
+    const a = await startApp();
+    const { res, location, state, id, sealed } = await beginSignIn(a);
     assert.equal(location.origin + location.pathname, `${mockBase}/oauth/v2/authorization`);
-    assert.equal(location.searchParams.get('client_id'), 'client-123');
+    assert.equal(location.searchParams.get('response_type'), 'code');
+    assert.equal(location.searchParams.get('client_id'), CLIENT_ID);
+    assert.equal(location.searchParams.get('redirect_uri'), `${a.base}/auth/linkedin/callback`);
     assert.equal(location.searchParams.get('scope'), 'r_dma_portability_3rd_party');
-    assert.equal(location.searchParams.get('redirect_uri'), `${base}/auth/linkedin/callback`);
-    assert.equal(location.searchParams.get('state'), state);
-    assert.ok(state.length >= 40);
+    assert.match(state, /^[0-9a-f]{16}\.[A-Za-z0-9_-]{32,}$/);
+    assert.ok(!sealed.includes(state), 'state cookie is encrypted');
+    assert.match(setCookies(res)[0], new RegExp(`^lc_state_${id}=[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+; Path=/auth; Max-Age=1800; HttpOnly; SameSite=Lax$`));
+
+    const selfServe = await startApp({ LINKEDIN_SCOPE: 'r_dma_portability_self_serve' });
+    assert.equal((await beginSignIn(selfServe)).location.searchParams.get('scope'), 'r_dma_portability_self_serve');
   });
 
-  test('callback rejects a state that does not match the cookie', async () => {
-    const { state } = await startFlow('Grace Hopper');
-    const res = await callback({ code: 'x', state }, 'lc_state=someone-else');
-    assert.equal(res.status, 400);
-    assert.match(await res.text(), /This sign-in expired/);
-    assert.equal(mode.lastTokenRequest?.get('code') === 'x', false);
-  });
-
-  test('callback shows a friendly page when the member cancels', async () => {
-    const { state, cookie } = await startFlow('Grace Hopper');
-    const res = await callback({ error: 'user_cancelled_authorize', error_description: 'cancelled', state }, cookie);
-    assert.equal(res.status, 200);
-    assert.match(await res.text(), /Nothing was shared/);
-    assert.equal(app.store.list().length, 0);
-  });
-
-  test('the thanks page appears before LinkedIn finishes sending connections', async () => {
-    // Hold the snapshot response until the test releases it.
-    let release;
-    mode.hold = new Promise((resolve) => (release = resolve));
-    try {
-      const { state, cookie } = await startFlow('Grace Hopper');
-      const res = await callback({ code: 'auth-code', state }, cookie);
-      assert.equal(res.status, 303);
-      assert.equal(app.store.list()[0].status, 'waiting');
-    } finally {
-      release();
-      mode.hold = null;
+  test('refuses requests that do not come from this site', async () => {
+    const a = await startApp();
+    for (const headers of [
+      { Origin: 'https://evil.example', 'Sec-Fetch-Site': 'cross-site' },
+      {},
+      { Origin: 'null', 'Sec-Fetch-Site': 'cross-site' },
+      { 'Sec-Fetch-Site': 'same-site' },
+    ]) {
+      const res = await post(a, '/start', headers);
+      assert.equal(res.status, 403, JSON.stringify(headers));
+      assert.deepEqual(setCookies(res), []);
+      assert.equal(res.headers.get('location'), null);
+      assert.match(await res.text(), /Start from the home page/);
     }
-    await app.idle();
-    assert.equal(app.store.list()[0].status, 'ready');
+    // Some browsers send `Origin: null`; Sec-Fetch-Site still identifies same-origin posts.
+    assert.equal((await post(a, '/start', { Origin: 'null', 'Sec-Fetch-Site': 'same-origin' })).status, 303);
+    assert.equal((await post(a, '/start', { 'Sec-Fetch-Site': 'same-origin' })).status, 303);
   });
 
-  test('a state can only be used once', async () => {
-    const { state, cookie } = await startFlow('Grace Hopper');
-    assert.equal((await callback({ code: 'auth-code', state }, cookie)).status, 303);
-    assert.equal((await callback({ code: 'auth-code', state }, cookie)).status, 400);
+  test('keeps no server-side state so many /start requests never lock out sign-ins', async () => {
+    const a = await startApp();
+    assert.equal('pendingStates' in a, false);
+    for (let i = 0; i < 50; i++) {
+      assert.equal((await post(a, '/start')).status, 303);
+    }
+  });
+});
+
+describe('GET /auth/linkedin/callback', () => {
+  test('signs in and sets an encrypted browser-session cookie', async () => {
+    const a = await startApp();
+    const { state, id, cookie } = await beginSignIn(a);
+    const res = await callback(a, { code: 'auth-code', state }, cookie);
+    assert.equal(res.status, 303);
+    assert.equal(res.headers.get('location'), '/connections');
+    const [clearedState, session] = setCookies(res);
+    assert.equal(clearedState, clearState(id));
+    assert.match(session, /^lc_session=[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+; Path=\/; HttpOnly; SameSite=Lax$/);
+    assert.doesNotMatch(session, /Max-Age|Expires|Secure/i);
+
+    const token = [...issued].at(-1);
+    assert.ok(!session.includes(token));
+    assert.ok(!session.includes(Buffer.from(token).toString('base64url').slice(0, 16)));
+
+    const [exchange] = tokenRequests();
+    assert.equal(exchange.form.get('grant_type'), 'authorization_code');
+    assert.equal(exchange.form.get('code'), 'auth-code');
+    assert.equal(exchange.form.get('client_id'), CLIENT_ID);
+    assert.equal(exchange.form.get('client_secret'), CLIENT_SECRET);
+    assert.equal(exchange.form.get('redirect_uri'), `${a.base}/auth/linkedin/callback`);
+    assert.deepEqual(a.logs, ['sign-in completed (scope: r_dma_portability_3rd_party)']);
   });
 
-  test('full flow stores an encrypted token and all connection pages', async () => {
-    const page = await signIn('Grace Hopper');
-    assert.match(page, /Thanks, Grace Hopper/);
-    assert.match(page, /You gave Bart access to your LinkedIn connections list/);
-
-    assert.equal(mode.lastTokenRequest.get('client_secret'), 'secret-456');
-    assert.equal(mode.lastTokenRequest.get('redirect_uri'), `${base}/auth/linkedin/callback`);
-
-    const raw = fs.readFileSync(path.join(dataDir, 'members.json'), 'utf8');
-    assert.equal(raw.includes(ISSUED_TOKEN), false, 'token must not be stored in plain text');
-    const [member] = app.store.list();
-    assert.equal(member.status, 'ready');
-    assert.equal(member.connectionCount, 2);
-    assert.equal(member.token, undefined);
-    assert.equal(app.store.tokenFor(member.id), ISSUED_TOKEN);
+  test('marks cookies Secure when the public URL is https', async () => {
+    const a = await startApp({ PUBLIC_URL: 'https://connections.example.com' });
+    const start = await post(a, '/start', { Origin: 'https://connections.example.com' });
+    assert.equal(start.status, 303);
+    const state = new URL(start.headers.get('location')).searchParams.get('state');
+    const id = state.split('.')[0];
+    const stateCookie = cookieValue(start, `lc_state_${id}`);
+    assert.equal(new URL(start.headers.get('location')).searchParams.get('redirect_uri'), 'https://connections.example.com/auth/linkedin/callback');
+    assert.match(setCookies(start)[0], /; HttpOnly; SameSite=Lax; Secure$/);
+    const res = await callback(a, { code: 'auth-code', state }, `lc_state_${id}=${stateCookie}`);
+    for (const c of setCookies(res)) assert.match(c, /; HttpOnly; SameSite=Lax; Secure$/);
+    const signOut = await post(a, '/sign-out', { Origin: 'https://connections.example.com', Cookie: `lc_session=${cookieValue(res, 'lc_session')}` });
+    const [cleared, notice] = setCookies(signOut);
+    assert.equal(cleared, `${CLEAR_SESSION}; Secure`);
+    assert.match(notice, /^lc_notice=[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+; Path=\/; Max-Age=60; HttpOnly; SameSite=Lax; Secure$/);
   });
 
-  test('member waits when LinkedIn has no data yet, and a later fetch completes it', async () => {
-    mode.data = 'not_ready';
-    await signIn('Grace Hopper');
-    const [member] = app.store.list();
-    assert.equal(member.status, 'waiting');
+  test('rejects missing, mismatched, forged, foreign-key and expired states and isolates concurrent sign-ins', async () => {
+    let clock = 1_764_590_400_000;
+    const a = await startApp({}, { now: () => clock });
+    const other = await startApp();
+    const { state, id, cookieName, cookie } = await beginSignIn(a);
+    const foreign = await beginSignIn(other);
 
-    mode.data = 'ready';
-    await app.retryWaiting();
-    const updated = app.store.get(member.id);
-    assert.equal(updated.status, 'ready');
-    assert.equal(updated.connectionCount, 2);
-  });
+    // Invalid or foreign cookies for a well-formed attempt id are cleared.
+    for (const [params, c, expectedId] of [
+      [{ code: 'x', state }, `${cookieName}=someone-else`, id],
+      [{ code: 'x', state: foreign.state }, foreign.cookie, foreign.id],
+    ]) {
+      const res = await callback(a, params, c);
+      assert.equal(res.status, 400);
+      assert.deepEqual(setCookies(res), [clearState(expectedId)]);
+      assert.match(await res.text(), /This sign-in expired/);
+    }
 
-  test('failed token exchange stores nothing', async () => {
+    // Malformed state or missing cookie sends no Set-Cookie.
+    for (const [params, c] of [
+      [{ code: 'x', state }, null],
+      [{ code: 'x', state: 'forged' }, 'lc_state=forged'],
+      [{ code: 'x' }, cookie],
+    ]) {
+      const res = await callback(a, params, c);
+      assert.equal(res.status, 400);
+      assert.deepEqual(setCookies(res), []);
+      assert.match(await res.text(), /This sign-in expired/);
+    }
+
+    // A stale callback with another state leaves the active cookie intact.
+    const older = await callback(a, { code: 'x', state: `${id}.wrong-suffix` }, cookie);
+    assert.equal(older.status, 400);
+    assert.deepEqual(setCookies(older), []);
+    assert.equal(tokenRequests().length, 0);
+
+    // Concurrent response ordering: hold first callback at token exchange, start second sign-in,
+    // let first fail and verify its Set-Cookie only clears its own attempt cookie so the second succeeds.
+    let release;
+    mode.holdToken = new Promise((r) => (release = r));
     mode.tokenStatus = 400;
-    const { state, cookie } = await startFlow('Grace Hopper');
-    const res = await callback({ code: 'bad', state }, cookie);
+    const firstPending = callback(a, { code: 'slow-code', state }, cookie);
+    await new Promise((r) => setTimeout(r, 20));
+    const second = await beginSignIn(a);
+    release();
+    mode.holdToken = null;
+    const firstRes = await firstPending;
+    assert.equal(firstRes.status, 502);
+    assert.deepEqual(setCookies(firstRes), [clearState(id)], 'only clears first attempt cookie');
+
+    mode.tokenStatus = 200;
+    const secondRes = await callback(a, { code: 'auth-code', state: second.state }, second.cookie);
+    assert.equal(secondRes.status, 303);
+    assert.equal(setCookies(secondRes)[0], clearState(second.id));
+
+    // Expired state cookie is rejected and cleared.
+    const third = await beginSignIn(a);
+    clock += 31 * 60 * 1000;
+    const expired = await callback(a, { code: 'x', state: third.state }, third.cookie);
+    assert.equal(expired.status, 400, 'expired');
+    assert.deepEqual(setCookies(expired), [clearState(third.id)]);
+  });
+
+  test('a cancelled consent is a friendly page without a session', async () => {
+    const a = await startApp();
+    const { state, id, cookie } = await beginSignIn(a);
+    const res = await callback(a, { error: 'user_cancelled_authorize', error_description: 'cancelled', state }, cookie);
+    assert.equal(res.status, 200);
+    assert.deepEqual(setCookies(res), [clearState(id)]);
+    const body = await res.text();
+    assert.match(body, /Sign-in cancelled/);
+    assert.match(body, /href="\/">Start again/);
+    assert.equal(tokenRequests().length, 0);
+  });
+
+  test('other LinkedIn errors show only a safe error code', async () => {
+    const a = await startApp();
+    let { state, cookie } = await beginSignIn(a);
+    let res = await callback(a, { error: 'access_denied', state }, cookie);
+    assert.equal(res.status, 400);
+    assert.match(await res.text(), /LinkedIn returned the error &quot;access_denied&quot;/);
+
+    ({ state, cookie } = await beginSignIn(a));
+    res = await callback(a, { error: '<img src=x onerror=alert(1)>', state }, cookie);
+    assert.equal(res.status, 400);
+    const body = await res.text();
+    assert.match(body, /unknown_error/);
+    assert.doesNotMatch(body, /onerror/);
+  });
+
+  test('a missing code or a failed token exchange creates no session', async () => {
+    const a = await startApp();
+    let { state, cookie } = await beginSignIn(a);
+    let res = await callback(a, { state }, cookie);
+    assert.equal(res.status, 400);
+    assert.equal(cookieValue(res, 'lc_session'), undefined);
+
+    mode.tokenStatus = 400;
+    ({ state, cookie } = await beginSignIn(a));
+    res = await callback(a, { code: 'bad', state }, cookie);
     assert.equal(res.status, 502);
+    assert.equal(cookieValue(res, 'lc_session'), undefined);
     assert.match(await res.text(), /LinkedIn sign-in failed/);
-    assert.equal(app.store.list().length, 0);
+    assert.ok(a.logs.includes('token exchange failed: token_exchange_failed (400)'));
+    assert.ok(!a.logs.some((l) => l.includes('authorization code not found')), 'provider error text is never logged');
   });
 
-  test('admin requires the password', async () => {
-    assert.equal((await fetch(`${base}/admin`)).status, 401);
-    const wrong = { Authorization: 'Basic ' + Buffer.from('admin:wrong-password-here').toString('base64') };
-    assert.equal((await fetch(`${base}/admin`, { headers: wrong })).status, 401);
-    assert.equal((await fetch(`${base}/admin/all.xlsx`)).status, 401);
-    const ok = await fetch(`${base}/admin`, { headers: adminAuth });
-    assert.equal(ok.status, 200);
-    assert.match(await ok.text(), /Nobody has shared their connections yet/);
+  test('a token too large for a cookie is revoked and reported clearly', async () => {
+    const a = await startApp();
+    mode.tokenValue = `huge-${'x'.repeat(4000)}`;
+    const { state, cookie } = await beginSignIn(a);
+    const res = await callback(a, { code: 'auth-code', state }, cookie);
+    assert.equal(res.status, 502);
+    assert.equal(cookieValue(res, 'lc_session'), undefined);
+    assert.match(await res.text(), /too large to keep in a browser cookie/);
+    assert.equal(revokeRequests().length, 1);
+    assert.equal(revokeRequests()[0].form.get('token'), mode.tokenValue);
+    assert.ok(a.logs.some((l) => /over the 3800 byte limit; token discarded/.test(l)));
+
+    // A long token that still fits works.
+    mode.tokenValue = `long-${'y'.repeat(2000)}`;
+    const ok = await signIn(a);
+    assert.ok(Buffer.byteLength(setCookies(ok.res)[1]) <= 3800);
+    assert.equal((await get(a, '/api/connections', ok.cookie)).status, 200);
+  });
+});
+
+describe('session lifecycle', () => {
+  test('/ sends signed-in members to /connections and clears broken cookies', async () => {
+    const a = await startApp();
+    const { cookie } = await signIn(a);
+    const home = await get(a, '/', cookie);
+    assert.equal(home.status, 303);
+    assert.equal(home.headers.get('location'), '/connections');
+
+    const broken = await get(a, '/', 'lc_session=garbage');
+    assert.equal(broken.status, 200);
+    assert.deepEqual(setCookies(broken), [CLEAR_SESSION]);
+    assert.deepEqual(setCookies(await get(a, '/')), []);
   });
 
-  test('admin lists members and serves Excel downloads', async () => {
-    await signIn('Grace Hopper');
-    await signIn('Katherine <Johnson>');
-    const page = await (await fetch(`${base}/admin`, { headers: adminAuth })).text();
-    assert.match(page, /Grace Hopper/);
-    assert.match(page, /Katherine &lt;Johnson&gt;/);
-    assert.equal(page.includes('<Johnson>'), false);
+  test('/connections needs a working session', async () => {
+    const a = await startApp();
+    const none = await get(a, '/connections');
+    assert.equal(none.status, 303);
+    assert.equal(none.headers.get('location'), '/');
+    assert.deepEqual(setCookies(none), []);
 
-    const [grace] = app.store.list();
-    const single = await fetch(`${base}/admin/members/${grace.id}.xlsx`, { headers: adminAuth });
-    assert.equal(single.status, 200);
-    assert.match(single.headers.get('content-disposition'), /Grace Hopper/);
-    const wb1 = new ExcelJS.Workbook();
-    await wb1.xlsx.load(Buffer.from(await single.arrayBuffer()));
-    const ws1 = wb1.getWorksheet('Connections');
-    assert.equal(ws1.rowCount, 3);
-    assert.equal(ws1.getRow(2).getCell(4).value, 'Analyst', 'position is trimmed');
-    assert.ok(ws1.getRow(2).getCell(5).value instanceof Date);
-    assert.equal(ws1.getRow(2).getCell(7).value.hyperlink, 'https://www.linkedin.com/in/ada-example');
+    const broken = await get(a, '/connections', 'lc_session=a.b.c');
+    assert.equal(broken.status, 303);
+    assert.equal(broken.headers.get('location'), '/');
+    assert.equal(setCookies(broken)[0], CLEAR_SESSION);
+    assert.ok(cookieValue(broken, 'lc_notice'));
 
-    const all = await fetch(`${base}/admin/all.xlsx`, { headers: adminAuth });
-    const wb2 = new ExcelJS.Workbook();
-    await wb2.xlsx.load(Buffer.from(await all.arrayBuffer()));
-    const ws2 = wb2.getWorksheet('Connections');
-    assert.equal(ws2.rowCount, 5);
-    assert.equal(ws2.getRow(1).getCell(1).value, 'Shared by');
-    assert.equal(ws2.getRow(4).getCell(1).value, 'Katherine <Johnson>');
+    const { cookie } = await signIn(a);
+    const page = await get(a, '/connections', cookie);
+    assert.equal(page.status, 200);
+    const body = await page.text();
+    assert.match(body, /<h1>Your LinkedIn connections<\/h1>/);
+    assert.match(body, /<form method="post" action="\/sign-out" data-busy-label="Signing out...">\s*<button type="submit" class="button secondary">Sign out<\/button>/);
+    assert.match(body, /<section id="status" class="status" aria-live="polite">/);
+    assert.match(body, /Checking LinkedIn for your connections\.\.\./);
+    assert.match(body, /<noscript>.*<a href="\/connections.xlsx">/s);
+    assert.ok(body.includes(`<a href="${PERMITTED_SERVICES}" target="_blank" rel="noopener noreferrer">`));
+    assert.match(body, /Done exporting\? Click Sign out above/);
   });
 
-  test('admin POST actions require same-origin requests', async () => {
-    await signIn('Grace Hopper');
-    const [member] = app.store.list();
-    const crossSite = await fetch(`${base}/admin/members/${member.id}/delete`, { method: 'POST', redirect: 'manual', headers: { ...adminAuth, Origin: 'https://evil.example' } });
-    assert.equal(crossSite.status, 403);
-    const noOrigin = await fetch(`${base}/admin/members/${member.id}/delete`, { method: 'POST', redirect: 'manual', headers: adminAuth });
-    assert.equal(noOrigin.status, 403);
-    const nullCrossSite = await fetch(`${base}/admin/members/${member.id}/delete`, {
-      method: 'POST',
-      redirect: 'manual',
-      headers: { ...adminAuth, Origin: 'null', 'Sec-Fetch-Site': 'cross-site' },
-    });
-    assert.equal(nullCrossSite.status, 403);
-    assert.equal(app.store.list().length, 1);
-
-    // Browsers send `Origin: null` under some referrer policies; Sec-Fetch-Site still identifies same-origin posts.
-    const nullSameOrigin = await fetch(`${base}/admin/members/${member.id}/fetch`, {
-      method: 'POST',
-      redirect: 'manual',
-      headers: { ...adminAuth, Origin: 'null', 'Sec-Fetch-Site': 'same-origin' },
-    });
-    assert.equal(nullSameOrigin.status, 303);
+  test('an expired LinkedIn token ends the session', async () => {
+    const a = await startApp();
+    mode.expiresIn = 0;
+    const { cookie } = await signIn(a);
+    const page = await get(a, '/connections', cookie);
+    assert.equal(page.status, 303);
+    assert.equal(page.headers.get('location'), '/');
+    assert.equal(setCookies(page)[0], CLEAR_SESSION);
+    assert.ok(cookieValue(page, 'lc_notice'));
+    const api = await get(a, '/api/connections', cookie);
+    assert.equal(api.status, 401);
+    assert.deepEqual(await api.json(), { status: 'unauthenticated' });
+    assert.equal(snapshotRequests().length, 0);
   });
 
-  test('pages use a referrer policy that keeps the Origin header on form posts', async () => {
-    const res = await fetch(base);
-    assert.equal(res.headers.get('referrer-policy'), 'same-origin');
+  test('a restart makes every existing session cookie unreadable', async () => {
+    const first = await startApp();
+    const { cookie } = await signIn(first);
+    assert.equal((await get(first, '/connections', cookie)).status, 200);
+    await first.stop();
+
+    const second = await startApp();
+    const page = await get(second, '/connections', cookie);
+    assert.equal(page.status, 303);
+    assert.equal(page.headers.get('location'), '/');
+    assert.equal(setCookies(page)[0], CLEAR_SESSION);
+    assert.ok(cookieValue(page, 'lc_notice'));
+    assert.equal((await get(second, '/api/connections', cookie)).status, 401);
+    assert.equal(snapshotRequests().length, 0);
+  });
+});
+
+describe('GET /api/connections', () => {
+  test('needs a session', async () => {
+    const a = await startApp();
+    const none = await get(a, '/api/connections');
+    assert.equal(none.status, 401);
+    assert.equal(none.headers.get('content-type'), 'application/json; charset=utf-8');
+    assert.deepEqual(await none.json(), { status: 'unauthenticated' });
+    assert.deepEqual(setCookies(none), []);
+    const stale = await get(a, '/api/connections', 'lc_session=stale');
+    assert.equal(stale.status, 401);
+    assert.equal(setCookies(stale)[0], CLEAR_SESSION);
+    assert.ok(cookieValue(stale, 'lc_notice'));
   });
 
-  test('admin can fetch again and delete a member', async () => {
+  test('reports not_ready while LinkedIn prepares the snapshot', async () => {
+    const a = await startApp();
+    const { cookie } = await signIn(a);
     mode.data = 'not_ready';
-    await signIn('Grace Hopper');
-    const [member] = app.store.list();
-    mode.data = 'ready';
-    const fetched = await fetch(`${base}/admin/members/${member.id}/fetch`, { method: 'POST', redirect: 'manual', headers: { ...adminAuth, Origin: base } });
-    assert.equal(fetched.status, 303);
-    assert.match(decodeURIComponent(fetched.headers.get('location')), /Fetched 2 connections for Grace Hopper/);
-    assert.ok(fs.existsSync(path.join(dataDir, 'connections', `${member.id}.json`)));
-
-    const deleted = await fetch(`${base}/admin/members/${member.id}/delete`, { method: 'POST', redirect: 'manual', headers: { ...adminAuth, Origin: base } });
-    assert.equal(deleted.status, 303);
-    assert.equal(app.store.list().length, 0);
-    assert.equal(fs.existsSync(path.join(dataDir, 'connections', `${member.id}.json`)), false);
+    const res = await get(a, '/api/connections', cookie);
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { status: 'not_ready' });
   });
 
-  test('deleting a colleague during a fetch keeps their data deleted', async () => {
-    let release;
-    mode.hold = new Promise((resolve) => (release = resolve));
-    try {
-      const { state, cookie } = await startFlow('Grace Hopper');
-      assert.equal((await callback({ code: 'auth-code', state }, cookie)).status, 303);
-      const [member] = app.store.list();
-      const deleted = await fetch(`${base}/admin/members/${member.id}/delete`, { method: 'POST', redirect: 'manual', headers: { ...adminAuth, Origin: base } });
-      assert.equal(deleted.status, 303);
-      release();
-      await app.idle();
-      assert.equal(app.store.list().length, 0);
-      assert.equal(fs.existsSync(path.join(dataDir, 'connections', `${member.id}.json`)), false);
-    } finally {
-      release();
-      mode.hold = null;
+  test('reads every page and previews only safe fields', async () => {
+    const a = await startApp();
+    const { cookie, token } = await signIn(a);
+    const res = await get(a, '/api/connections', cookie);
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), {
+      status: 'ready',
+      count: 2,
+      preview: [
+        { firstName: 'Ada', lastName: 'Lovelace', company: 'Analytical Engines', position: 'Analyst', connectedOn: '2026-11-28' },
+        { firstName: 'Alan', lastName: 'Turing', company: 'Bletchley', position: 'Researcher', connectedOn: '2009-10-03' },
+      ],
+    });
+    const pages = snapshotRequests();
+    assert.deepEqual(pages.map((r) => r.query.get('start')), ['0', '1', '2']);
+    for (const r of pages) {
+      assert.equal(r.headers.authorization, `Bearer ${token}`);
+      assert.equal(r.headers['linkedin-version'], '202312');
+      assert.equal(r.headers['x-restli-protocol-version'], '2.0.0');
+      assert.equal(r.query.get('q'), 'criteria');
+      assert.equal(r.query.get('domain'), 'CONNECTIONS');
     }
   });
 
-  test('a malformed page keeps the previous complete list', async () => {
-    await signIn('Grace Hopper');
-    const [member] = app.store.list();
-    assert.equal(app.store.loadConnections(member.id).length, 2);
-
-    mode.data = 'malformed';
-    const { member: updated, outcome } = await app.collect(member.id);
-    assert.equal(outcome, 'error');
-    assert.equal(updated.status, 'ready');
-    assert.equal(updated.connectionCount, 2);
-    assert.match(updated.lastError, /previous list is kept/);
-    assert.equal(app.store.loadConnections(member.id).length, 2);
+  test('previews at most 8 rows and keeps unparseable dates as text', async () => {
+    const a = await startApp();
+    const { cookie } = await signIn(a);
+    mode.data = 'many';
+    const body = await (await get(a, '/api/connections', cookie)).json();
+    assert.equal(body.count, 12);
+    assert.equal(body.preview.length, 8);
+    assert.deepEqual(body.preview.map((r) => r.firstName), MANY_ROWS.slice(0, 8).map((r) => r['First Name']));
+    assert.equal(body.preview[0].connectedOn, '2025-01-01');
+    assert.equal(body.preview[2].connectedOn, 'sometime in 2020');
   });
 
-  test('a malformed page never marks a new colleague as ready', async () => {
-    mode.data = 'malformed';
-    await signIn('Grace Hopper');
-    const [member] = app.store.list();
-    assert.equal(member.status, 'waiting');
-    assert.equal(member.connectionCount, null);
-    assert.equal(fs.existsSync(path.join(dataDir, 'connections', `${member.id}.json`)), false);
+  test('reports an empty list honestly', async () => {
+    const a = await startApp();
+    const { cookie } = await signIn(a);
+    mode.data = 'empty';
+    assert.deepEqual(await (await get(a, '/api/connections', cookie)).json(), { status: 'ready', count: 0, preview: [] });
   });
 
-  test('fetch again says so when LinkedIn returns no data and the old list is kept', async () => {
-    await signIn('Grace Hopper');
-    const [member] = app.store.list();
+  for (const data of ['unauthorized', 'forbidden']) {
+    test(`ends the session when LinkedIn refuses access (${data})`, async () => {
+      const a = await startApp();
+      const { cookie } = await signIn(a);
+      mode.data = data;
+      const res = await get(a, '/api/connections', cookie);
+      assert.equal(res.status, 401);
+      assert.deepEqual(setCookies(res), [CLEAR_SESSION]);
+      const body = await res.json();
+      assert.equal(body.status, 'unauthorized');
+      assert.match(body.message, /^LinkedIn refused access/);
+      assert.ok(a.logs.includes(`fetching connections failed: snapshot_failed (${data === 'forbidden' ? 403 : 401})`));
+      assert.ok(!a.logs.some((l) => /Invalid access token|Not enough permissions/.test(l)), 'provider error text is never logged');
+    });
+  }
+
+  for (const data of ['server_error', 'malformed', 'drop']) {
+    test(`keeps the session when LinkedIn fails (${data})`, async () => {
+      const a = await startApp();
+      const { cookie } = await signIn(a);
+      mode.data = data;
+      const res = await get(a, '/api/connections', cookie);
+      assert.equal(res.status, 502);
+      assert.deepEqual(setCookies(res), []);
+      assert.deepEqual(await res.json(), { status: 'error', message: 'Could not reach LinkedIn right now. Your session is still active. Try again in a moment.' });
+      mode.data = 'ready';
+      assert.equal((await get(a, '/api/connections', cookie)).status, 200, 'session still works');
+    });
+  }
+});
+
+describe('GET /connections.xlsx', () => {
+  test('builds the Excel file in memory from a fresh fetch', async () => {
+    const a = await startApp();
+    const { cookie } = await signIn(a);
+    const res = await get(a, '/connections.xlsx', cookie);
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('content-type'), 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    assert.equal(res.headers.get('content-disposition'), `attachment; filename="LinkedIn connections - ${today()}.xlsx"`);
+    assert.equal(res.headers.get('cache-control'), 'no-store');
+    const buffer = Buffer.from(await res.arrayBuffer());
+    assert.equal(Number(res.headers.get('content-length')), buffer.length);
+    const wb = new ExcelJS.Workbook();
+    await wb.xlsx.load(buffer);
+    const ws = wb.getWorksheet('Connections');
+    assert.deepEqual(ws.getRow(1).values.slice(1), ['First Name', 'Last Name', 'Company', 'Position', 'Connected On', 'Email Address', 'URL']);
+    assert.equal(ws.rowCount, 3);
+    assert.equal(ws.getRow(2).getCell(4).value, 'Analyst', 'position is trimmed');
+    assert.deepEqual(ws.getRow(2).getCell(5).value, new Date(Date.UTC(2026, 10, 28)));
+    assert.equal(ws.getRow(2).getCell(7).value.hyperlink, 'https://www.linkedin.com/in/ada-example');
+    assert.equal(ws.getRow(3).getCell(6).value, 'alan@example.com');
+    assert.equal(snapshotRequests().length, 3);
+  });
+
+  test('answers JSON to scripts and redirects navigations when signed out', async () => {
+    const a = await startApp();
+    const json = await get(a, '/connections.xlsx');
+    assert.equal(json.status, 401);
+    assert.deepEqual(await json.json(), { status: 'unauthenticated' });
+    const nav = await navigate(a, '/connections.xlsx');
+    assert.equal(nav.status, 303);
+    assert.equal(nav.headers.location, '/');
+    assert.equal(nav.headers['set-cookie'], undefined, 'first-time visitor gets no false expired notice');
+    const stale = await navigate(a, '/connections.xlsx', 'lc_session=stale');
+    assert.equal(stale.status, 303);
+    assert.equal(stale.headers.location, '/');
+    assert.equal(stale.headers['set-cookie'][0], CLEAR_SESSION);
+    assert.ok(stale.headers['set-cookie'][1].startsWith('lc_notice='));
+  });
+
+  test('says 409 while LinkedIn is not ready', async () => {
+    const a = await startApp();
+    const { cookie } = await signIn(a);
     mode.data = 'not_ready';
-    const res = await fetch(`${base}/admin/members/${member.id}/fetch`, { method: 'POST', redirect: 'manual', headers: { ...adminAuth, Origin: base } });
-    const notice = decodeURIComponent(res.headers.get('location'));
-    assert.match(notice, /LinkedIn returned no data for Grace Hopper\. The previous list is kept\./);
-    assert.doesNotMatch(notice, /Fetched/);
-    assert.equal(app.store.loadConnections(member.id).length, 2);
+    const json = await get(a, '/connections.xlsx', cookie);
+    assert.equal(json.status, 409);
+    assert.deepEqual(await json.json(), { status: 'not_ready', message: 'LinkedIn is still preparing your data. Your session is still active. Try again in a few minutes.' });
+    const nav = await navigate(a, '/connections.xlsx', cookie);
+    assert.equal(nav.status, 409);
+    assert.match(nav.headers['content-type'], /text\/html/);
+    assert.match(nav.body, /LinkedIn is still preparing your data/);
+    assert.match(nav.body, /href="\/connections">Back to your connections/);
   });
 
-  test('a refused token shows LinkedIn\'s reason, logs a token check and keeps the data', async () => {
-    await signIn('Grace Hopper');
-    const [member] = app.store.list();
-    mode.revoked = true;
-    try {
-      const { member: updated, outcome } = await app.collect(member.id);
-      assert.equal(outcome, 'error');
-      assert.equal(updated.status, 'error');
-      assert.equal(updated.lastError, 'LinkedIn refused access (401): Invalid access token / INVALID_ACCESS_TOKEN / 65600');
-      assert.equal(updated.connectionCount, 2);
-      assert.equal(app.store.loadConnections(member.id).length, 2);
-      const check = logs.find((l) => l.startsWith(`token check ${member.id}:`));
-      assert.ok(check, 'token check logged');
-      const info = JSON.parse(check.slice(check.indexOf(':') + 1));
-      assert.deepEqual(info, { active: false, status: 'revoked', scope: 'r_dma_portability_3rd_party', authType: '3L', authorizedAt: '2025-12-01T12:00:00.000Z', expiresAt: '2026-01-30T12:00:00.000Z' });
-      assert.ok(logs.includes(`consent check ${member.id}: {"registered":true,"scopes":["DMA"],"regulatedAt":"2025-12-01T12:00:00.000Z"}`));
-      assert.ok(!logs.some((l) => l.includes(ISSUED_TOKEN)), 'token never logged');
-      assert.ok(logs.some((l) => l === `member ${member.id} shared access (scope: r_dma_portability_3rd_party)`));
-    } finally {
-      mode.revoked = false;
+  test('ends the session when LinkedIn refuses access', async () => {
+    const a = await startApp();
+    const { cookie } = await signIn(a);
+    mode.data = 'unauthorized';
+    const json = await get(a, '/connections.xlsx', cookie);
+    assert.equal(json.status, 401);
+    assert.deepEqual(setCookies(json), [CLEAR_SESSION]);
+    assert.equal((await json.json()).status, 'unauthorized');
+    const nav = await navigate(a, '/connections.xlsx', cookie);
+    assert.equal(nav.status, 401);
+    assert.deepEqual(nav.headers['set-cookie'], [CLEAR_SESSION]);
+    assert.match(nav.body, /LinkedIn refused access/);
+    assert.match(nav.body, /href="\/">Sign in again/);
+  });
+
+  test('keeps the session when LinkedIn fails', async () => {
+    const a = await startApp();
+    const { cookie } = await signIn(a);
+    mode.data = 'server_error';
+    const json = await get(a, '/connections.xlsx', cookie);
+    assert.equal(json.status, 502);
+    assert.deepEqual(setCookies(json), []);
+    assert.equal((await json.json()).status, 'error');
+    const nav = await navigate(a, '/connections.xlsx', cookie);
+    assert.equal(nav.status, 502);
+    assert.match(nav.body, /Could not reach LinkedIn/);
+  });
+});
+
+describe('POST /sign-out', () => {
+  test('revokes the token, clears the cookie and says so', async () => {
+    const a = await startApp();
+    const { cookie, token } = await signIn(a);
+    const res = await post(a, '/sign-out', { Origin: a.base, Cookie: cookie });
+    assert.equal(res.status, 303);
+    assert.equal(res.headers.get('location'), '/');
+    assert.equal(setCookies(res)[0], CLEAR_SESSION);
+    const notice = cookieValue(res, 'lc_notice');
+    assert.ok(notice);
+    assert.match(await (await get(a, '/', `lc_notice=${notice}`)).text(), /LinkedIn revoked the access token/);
+    const [revoke] = revokeRequests();
+    assert.equal(revoke.form.get('token'), token);
+    assert.equal(revoke.form.get('client_id'), CLIENT_ID);
+    assert.equal(revoke.form.get('client_secret'), CLIENT_SECRET);
+    assert.match(revoke.headers['content-type'], /^application\/x-www-form-urlencoded/);
+    // A copied cookie is useless afterwards because LinkedIn no longer accepts the token.
+    const replay = await get(a, '/api/connections', cookie);
+    assert.equal(replay.status, 401);
+    assert.equal((await replay.json()).status, 'unauthorized');
+  });
+
+  for (const failure of ['fail', 'drop']) {
+    test(`still signs out when revocation fails (${failure})`, async () => {
+      const a = await startApp();
+      const { cookie } = await signIn(a);
+      mode.revoke = failure;
+      const res = await post(a, '/sign-out', { Origin: a.base, Cookie: cookie });
+      assert.equal(res.status, 303);
+      assert.equal(res.headers.get('location'), '/');
+      assert.equal(setCookies(res)[0], CLEAR_SESSION);
+      const notice = cookieValue(res, 'lc_notice');
+      assert.match(await (await get(a, '/', `lc_notice=${notice}`)).text(), /You are signed out and your session cookie is cleared/);
+      assert.ok(a.logs.includes(`token revocation failed (status ${failure === 'fail' ? 400 : 0})`));
+    });
+  }
+
+  test('signs out without calling LinkedIn when there is no working session', async () => {
+    const a = await startApp();
+    for (const cookie of [null, 'lc_session=stale']) {
+      const res = await post(a, '/sign-out', { Origin: a.base, ...(cookie ? { Cookie: cookie } : {}) });
+      assert.equal(res.status, 303);
+      assert.equal(res.headers.get('location'), '/');
+      assert.equal(setCookies(res)[0], CLEAR_SESSION);
+      assert.ok(cookieValue(res, 'lc_notice'));
     }
+    assert.equal(revokeRequests().length, 0);
+  });
+
+  test('refuses requests that do not come from this site', async () => {
+    const a = await startApp();
+    const { cookie } = await signIn(a);
+    for (const headers of [{ Origin: 'https://evil.example' }, {}, { Origin: 'null', 'Sec-Fetch-Site': 'cross-site' }]) {
+      const res = await post(a, '/sign-out', { ...headers, Cookie: cookie });
+      assert.equal(res.status, 403);
+      assert.deepEqual(setCookies(res), []);
+      assert.match(await res.text(), /Sign out from this app/);
+    }
+    assert.equal(revokeRequests().length, 0);
+    assert.equal((await get(a, '/connections', cookie)).status, 200, 'session untouched');
+    const sameOrigin = await post(a, '/sign-out', { Origin: 'null', 'Sec-Fetch-Site': 'same-origin', Cookie: cookie });
+    assert.equal(sameOrigin.headers.get('location'), '/');
+    assert.ok(cookieValue(sameOrigin, 'lc_notice'));
+  });
+});
+
+describe('LinkedIn client', () => {
+  test('exposes only what the app uses', () => {
+    assert.deepEqual(Object.keys(linkedin).sort(), ['LINKEDIN_VERSION', 'LinkedInError', 'authorizationUrl', 'exchangeCode', 'fetchConnections', 'revokeToken']);
+    assert.equal(linkedin.LINKEDIN_VERSION, '202312');
+  });
+
+  test('revokeToken never throws', async () => {
+    const closed = `http://127.0.0.1:${await freePort()}`;
+    assert.deepEqual(await linkedin.revokeToken({ authBase: closed, clientId: 'a', clientSecret: 'b', token: 'c' }), { ok: false, status: 0 });
+    mode.revoke = 'fail';
+    assert.deepEqual(await linkedin.revokeToken({ authBase: mockBase, clientId: CLIENT_ID, clientSecret: CLIENT_SECRET, token: 'c' }), { ok: false, status: 400 });
+  });
+});
+
+describe('zero disk writes', () => {
+  test('src never imports the file system', () => {
+    for (const file of fs.readdirSync(path.join(root, 'src'))) {
+      const source = fs.readFileSync(path.join(root, 'src', file), 'utf8');
+      assert.doesNotMatch(source, /from ['"](node:)?fs(\/promises)?['"]|require\(['"](node:)?fs/, file);
+      assert.doesNotMatch(source, /writeFile|createWriteStream|mkdir|appendFile/, file);
+    }
+    assert.ok(!fs.existsSync(path.join(root, 'src', 'store.js')));
+  });
+
+  const flags = process.allowedNodeEnvironmentFlags;
+  const canSandbox = flags.has('--permission') && flags.has('--allow-net');
+  test('the real server completes every journey with file writes denied', { skip: !canSandbox && 'needs Node with --permission and --allow-net' }, async () => {
+    const port = await freePort();
+    const base = `http://127.0.0.1:${port}`;
+    const output = [];
+    const child = spawn(process.execPath, ['--permission', `--allow-fs-read=${root}`, '--allow-net', 'src/server.js'], {
+      cwd: root,
+      env: {
+        PATH: process.env.PATH,
+        SystemRoot: process.env.SystemRoot,
+        ...baseEnv(base),
+        PORT: String(port),
+        ADMIN_PASSWORD: 'legacy-value-is-ignored',
+        DATA_DIR: path.join(root, 'should-never-exist'),
+      },
+    });
+    child.stdout.on('data', (d) => output.push(String(d)));
+    child.stderr.on('data', (d) => output.push(String(d)));
+    try {
+      let up = false;
+      for (let i = 0; i < 100 && !up; i++) {
+        up = await fetch(`${base}/healthz`).then((r) => r.ok, () => false);
+        if (!up) await new Promise((r) => setTimeout(r, 100));
+      }
+      assert.ok(up, `server started: ${output.join('')}`);
+      const a = { base, config: { publicOrigin: base } };
+      const { cookie } = await signIn(a);
+      assert.equal((await get(a, '/connections', cookie)).status, 200);
+      assert.equal((await (await get(a, '/api/connections', cookie)).json()).count, 2);
+      const xlsx = await get(a, '/connections.xlsx', cookie);
+      assert.equal(xlsx.status, 200);
+      assert.ok((await xlsx.arrayBuffer()).byteLength > 5000);
+      const signOutRes = await post(a, '/sign-out', { Origin: base, Cookie: cookie });
+      assert.equal(signOutRes.headers.get('location'), '/');
+      assert.ok(cookieValue(signOutRes, 'lc_notice'));
+    } finally {
+      child.kill();
+      await new Promise((r) => (child.exitCode !== null ? r() : child.once('exit', r)));
+    }
+    const log = output.join('');
+    assert.doesNotMatch(log, /ERR_ACCESS_DENIED/);
+    for (const token of issued) assert.ok(!log.includes(token), 'token never logged');
+    assert.ok(!fs.existsSync(path.join(root, 'should-never-exist')));
   });
 });

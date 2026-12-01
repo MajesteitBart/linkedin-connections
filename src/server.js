@@ -1,337 +1,388 @@
+// Stateless web app: each member's LinkedIn access token lives only in an encrypted
+// browser-session cookie. The cookie key lives only in this process's memory, so a
+// restart ends every session. Nothing is written to disk.
 import crypto from 'node:crypto';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { authorizationUrl, exchangeCode, fetchConnections, introspectToken, LinkedInError, memberAuthorization } from './linkedin.js';
-import { createStore } from './store.js';
-import { buildWorkbook } from './xlsx.js';
-import { ADMIN_JS, STYLE_CSS, adminPage, donePage, landingPage, messagePage } from './views.js';
+import { authorizationUrl, exchangeCode, fetchConnections, LinkedInError, revokeToken } from './linkedin.js';
+import { buildWorkbook, previewRow } from './xlsx.js';
+import { APP_JS, STYLE_CSS, connectionsPage, landingPage, messagePage } from './views.js';
 
 const STATE_TTL_MS = 30 * 60 * 1000; // LinkedIn authorization codes live 30 minutes.
-const MAX_PENDING_STATES = 1000;
+const STATE_ID_PATTERN = /^([0-9a-f]{16})\.[A-Za-z0-9_-]+$/;
+const NOTICE_TTL_MS = 60 * 1000;
+const MAX_SESSION_COOKIE_BYTES = 3800; // Browsers drop cookies over about 4096 bytes, attributes included.
+const PREVIEW_ROWS = 8;
+const DEFAULT_REPO_URL = 'https://github.com/MajesteitBart/linkedin-connections';
+const COMMIT_PATTERN = /^[0-9a-f]{7,40}$/i;
+const NOTICES = new Set(['revoked', 'signed_out', 'expired']);
+const XLSX_TYPE = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
 
+const UNAUTHORIZED_MESSAGE =
+  "LinkedIn refused access to your connections. Sign in again. If this keeps happening, check that this app is still allowed in LinkedIn's Permitted Services settings.";
+const ERROR_MESSAGE = 'Could not reach LinkedIn right now. Your session is still active. Try again in a moment.';
+const NOT_READY_MESSAGE = 'LinkedIn is still preparing your data. Your session is still active. Try again in a few minutes.';
+
+// Reads only the variables below. Other variables (for example from older deploys) are ignored.
 export function loadConfig(env = process.env) {
-  const required = ['LINKEDIN_CLIENT_ID', 'LINKEDIN_CLIENT_SECRET', 'PUBLIC_URL', 'ADMIN_PASSWORD', 'TOKEN_ENCRYPTION_KEY'];
+  const required = ['LINKEDIN_CLIENT_ID', 'LINKEDIN_CLIENT_SECRET', 'PUBLIC_URL'];
   const missing = required.filter((k) => !env[k]);
   if (missing.length) throw new Error(`Missing environment variables: ${missing.join(', ')}`);
-  if (env.ADMIN_PASSWORD.length < 16) throw new Error('ADMIN_PASSWORD must be at least 16 characters');
-  const encryptionKey = Buffer.from(env.TOKEN_ENCRYPTION_KEY, 'base64');
-  if (encryptionKey.length !== 32) throw new Error('TOKEN_ENCRYPTION_KEY must be 32 bytes, base64 encoded');
-  const publicUrl = new URL(env.PUBLIC_URL);
+  const publicUrl = httpUrl('PUBLIC_URL', env.PUBLIC_URL);
+  const port = Number(env.PORT || 8787);
+  if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('PORT must be a whole number from 0 to 65535');
+  // An invalid commit value only hides the commit link; it never stops the app.
+  const commit = [env.SOURCE_COMMIT, env.COMMIT_SHA].find((v) => COMMIT_PATTERN.test(v ?? ''));
   return {
     clientId: env.LINKEDIN_CLIENT_ID,
     clientSecret: env.LINKEDIN_CLIENT_SECRET,
     publicOrigin: publicUrl.origin,
     redirectUri: new URL('/auth/linkedin/callback', publicUrl.origin).toString(),
     secureCookies: publicUrl.protocol === 'https:',
-    adminPassword: env.ADMIN_PASSWORD,
-    encryptionKey,
-    dataDir: path.resolve(env.DATA_DIR || './data'),
     host: env.HOST || '127.0.0.1',
-    port: Number(env.PORT || 8787),
-    recipient: env.RECIPIENT_NAME || 'Bart',
+    port,
     scope: env.LINKEDIN_SCOPE || 'r_dma_portability_3rd_party',
-    authBase: env.LINKEDIN_AUTH_BASE || 'https://www.linkedin.com',
-    apiBase: env.LINKEDIN_API_BASE || 'https://api.linkedin.com',
-    retryMinutes: Number(env.RETRY_INTERVAL_MINUTES || 30),
+    authBase: httpUrl('LINKEDIN_AUTH_BASE', env.LINKEDIN_AUTH_BASE || 'https://www.linkedin.com').origin,
+    apiBase: httpUrl('LINKEDIN_API_BASE', env.LINKEDIN_API_BASE || 'https://api.linkedin.com').origin,
+    repoUrl: httpUrl('REPO_URL', env.REPO_URL || DEFAULT_REPO_URL).href.replace(/\/+$/, ''),
+    commitSha: commit ? commit.toLowerCase() : null,
   };
 }
 
-export function createApp(config, { log = console } = {}) {
-  const store = createStore({ dataDir: config.dataDir, encryptionKey: config.encryptionKey });
-  const pendingStates = new Map(); // state -> { name, createdAt }
-  const busy = new Set();
-  const adminPasswordHash = sha256(config.adminPassword);
+function httpUrl(name, value) {
+  let url;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new Error(`${name} must be an http or https URL`);
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new Error(`${name} must be an http or https URL`);
+  return url;
+}
+
+// AES-256-GCM with a 12-byte IV. Output: base64url(iv).base64url(tag).base64url(ciphertext).
+function sealJson(key, payload) {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const data = Buffer.concat([cipher.update(JSON.stringify(payload), 'utf8'), cipher.final()]);
+  return [iv, cipher.getAuthTag(), data].map((b) => b.toString('base64url')).join('.');
+}
+
+function openJson(key, value) {
+  try {
+    const parts = String(value).split('.');
+    if (parts.length !== 3) return null;
+    const [iv, tag, data] = parts.map((p) => Buffer.from(p, 'base64url'));
+    if (iv.length !== 12 || tag.length !== 16) return null;
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv, { authTagLength: 16 });
+    decipher.setAuthTag(tag);
+    return JSON.parse(Buffer.concat([decipher.update(data), decipher.final()]).toString('utf8'));
+  } catch {
+    return null;
+  }
+}
+
+export function sealSession(key, session) {
+  return sealJson(key, session);
+}
+
+// Returns { t, e } or null when the value is malformed, tampered with or sealed with another key.
+export function openSession(key, value) {
+  const session = openJson(key, value);
+  if (typeof session?.t !== 'string' || !session.t) return null;
+  if (session.e !== null && !Number.isFinite(session.e)) return null;
+  return { t: session.t, e: session.e };
+}
+
+export function sealState(key, payload) {
+  return sealJson(key, payload);
+}
+
+// Returns { s, e } or null when malformed, tampered with or sealed with another key.
+export function openState(key, value) {
+  const state = openJson(key, value);
+  if (typeof state?.s !== 'string' || !state.s) return null;
+  if (!Number.isFinite(state.e)) return null;
+  return { s: state.s, e: state.e };
+}
+
+function safeEqual(a, b) {
+  const ab = Buffer.from(String(a), 'utf8');
+  const bb = Buffer.from(String(b), 'utf8');
+  return ab.length === bb.length && crypto.timingSafeEqual(ab, bb);
+}
+
+export function createApp(config, { log = console, now = Date.now } = {}) {
+  // Generated on every start and never written anywhere. Separate keys keep cookie types distinct.
+  const sessionKey = crypto.randomBytes(32);
+  const stateKey = crypto.randomBytes(32);
+  const noticeKey = crypto.randomBytes(32);
   const authOrigin = new URL(config.authBase).origin;
-
-  // Fetches connections for one member and records the outcome.
-  // Returns { member, outcome } with outcome 'fetched', 'not_ready', 'error', 'busy' or 'missing'.
-  async function collect(id) {
-    if (busy.has(id)) return { member: store.get(id), outcome: 'busy' };
-    busy.add(id);
-    try {
-      const member = store.get(id);
-      if (!member) return { member: null, outcome: 'missing' };
-      const now = new Date().toISOString();
-      if (member.tokenExpiresAt && Date.parse(member.tokenExpiresAt) < Date.now()) {
-        return { member: store.update(id, { status: 'error', lastCheckedAt: now, lastError: 'Token expired. Ask for a new sign-in.' }), outcome: 'error' };
-      }
-      try {
-        const result = await fetchConnections({ apiBase: config.apiBase, accessToken: store.tokenFor(id) });
-        // The admin may have deleted this member while LinkedIn was answering.
-        if (!store.get(id)) return { member: null, outcome: 'missing' };
-        if (result.status === 'not_ready') {
-          const updated = store.update(id, { status: member.connectionCount == null ? 'waiting' : member.status, lastCheckedAt: now, lastError: null });
-          return { member: updated, outcome: 'not_ready' };
-        }
-        store.saveConnections(id, result.rows);
-        const updated = store.update(id, { status: 'ready', connectionCount: result.rows.length, fetchedAt: now, lastCheckedAt: now, lastError: null });
-        return { member: updated, outcome: 'fetched' };
-      } catch (err) {
-        log.error(`collect ${id} failed: ${err instanceof LinkedInError ? err.message : err?.name}`);
-        if (!store.get(id)) return { member: null, outcome: 'missing' };
-        const status = err instanceof LinkedInError ? err.status : 0;
-        if (status === 401 || status === 403) {
-          await logTokenCheck(id);
-          if (!store.get(id)) return { member: null, outcome: 'missing' };
-          const reason = err.detail || 'no reason given';
-          const updated = store.update(id, { status: 'error', lastCheckedAt: now, lastError: `LinkedIn refused access (${status}): ${reason}` });
-          return { member: updated, outcome: 'error' };
-        }
-        const waiting = member.connectionCount == null;
-        const updated = store.update(id, {
-          status: waiting ? 'waiting' : member.status,
-          lastCheckedAt: now,
-          lastError: waiting ? 'Fetching failed, will retry.' : 'Fetching failed. The previous list is kept.',
-        });
-        return { member: updated, outcome: 'error' };
-      }
-    } finally {
-      busy.delete(id);
-    }
-  }
-
-  // Logs what LinkedIn says about a refused token (scope, status, dates). Never logs the token.
-  async function logTokenCheck(id) {
-    try {
-      const info = await introspectToken({ authBase: config.authBase, clientId: config.clientId, clientSecret: config.clientSecret, token: store.tokenFor(id) });
-      log.error(`token check ${id}: ${JSON.stringify(info)}`);
-    } catch (err) {
-      log.error(`token check ${id} failed: ${err instanceof LinkedInError ? err.message : err?.name}`);
-    }
-    try {
-      const consent = await memberAuthorization({ apiBase: config.apiBase, accessToken: store.tokenFor(id) });
-      log.error(`consent check ${id}: ${JSON.stringify(consent)}`);
-    } catch (err) {
-      log.error(`consent check ${id} failed: ${err instanceof LinkedInError ? err.message : err?.name}`);
-    }
-  }
-
-  const inflight = new Set();
-  function track(promise) {
-    const tracked = promise
-      .catch((err) => log.error(`background collect failed: ${err?.name}`))
-      .finally(() => inflight.delete(tracked));
-    inflight.add(tracked);
-  }
-  // Resolves when background fetches have finished. Used by tests and shutdown.
-  const idle = () => Promise.all([...inflight]);
-
-  async function retryWaiting() {
-    for (const m of store.list()) {
-      if (m.status === 'waiting') await collect(m.id);
-    }
-  }
-
-  function prunePendingStates() {
-    const cutoff = Date.now() - STATE_TTL_MS;
-    for (const [state, entry] of pendingStates) if (entry.createdAt < cutoff) pendingStates.delete(state);
-  }
-
-  function isAdmin(req) {
-    const header = req.headers.authorization || '';
-    if (!header.startsWith('Basic ')) return false;
-    const decoded = Buffer.from(header.slice(6), 'base64').toString('utf8');
-    const password = decoded.slice(decoded.indexOf(':') + 1);
-    return crypto.timingSafeEqual(sha256(password), adminPasswordHash);
-  }
-
-  // CSRF guard for admin form posts. Browsers set both headers and pages cannot forge them.
-  function isSameOrigin(req) {
-    const origin = req.headers.origin;
-    if (origin && origin !== 'null') return origin === config.publicOrigin;
-    return req.headers['sec-fetch-site'] === 'same-origin';
-  }
+  const site = { repoUrl: config.repoUrl, commitSha: config.commitSha };
 
   const securityHeaders = {
-    'Content-Security-Policy': `default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; form-action 'self' ${authOrigin}; frame-ancestors 'none'; base-uri 'none'`,
+    'Content-Security-Policy': `default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; img-src 'self'; form-action 'self' ${authOrigin}; frame-ancestors 'none'; base-uri 'none'`,
     'X-Content-Type-Options': 'nosniff',
-    // "no-referrer" would make browsers send `Origin: null` on form posts, which breaks isSameOrigin.
+    // "no-referrer" would make browsers send `Origin: null` on form posts, which weakens isSameOrigin.
     'Referrer-Policy': 'same-origin',
     'X-Frame-Options': 'DENY',
   };
+
+  const assets = {
+    '/style.css': { body: STYLE_CSS, type: 'text/css; charset=utf-8' },
+    '/app.js': { body: APP_JS, type: 'text/javascript; charset=utf-8' },
+  };
+  for (const asset of Object.values(assets)) {
+    asset.etag = `"${crypto.createHash('sha256').update(asset.body).digest('base64url').slice(0, 22)}"`;
+  }
 
   function send(res, status, body, headers = {}) {
     res.writeHead(status, { ...securityHeaders, 'Cache-Control': 'no-store', ...headers });
     res.end(body);
   }
   const html = (res, status, body, headers = {}) => send(res, status, body, { 'Content-Type': 'text/html; charset=utf-8', ...headers });
+  const json = (res, status, body, headers = {}) => send(res, status, JSON.stringify(body), { 'Content-Type': 'application/json; charset=utf-8', ...headers });
   const redirect = (res, location, headers = {}) => send(res, 303, '', { Location: location, ...headers });
+  const message = (res, status, { title, message: text, action }, headers = {}) =>
+    html(res, status, messagePage({ title, message: text, action, ...site }), headers);
 
-  function cookie(name, value, { path: cookiePath, maxAge }) {
-    return `${name}=${value}; Path=${cookiePath}; Max-Age=${maxAge}; HttpOnly; SameSite=Lax${config.secureCookies ? '; Secure' : ''}`;
+  const cookieFlags = `; HttpOnly; SameSite=Lax${config.secureCookies ? '; Secure' : ''}`;
+  const stateCookie = (id, value, maxAge) => `lc_state_${id}=${value}; Path=/auth; Max-Age=${maxAge}${cookieFlags}`;
+  // No Max-Age or Expires: browsers treat this as a session cookie.
+  const sessionCookie = (value) => `lc_session=${value}; Path=/${cookieFlags}`;
+  const clearSessionCookie = `lc_session=; Path=/; Max-Age=0${cookieFlags}`;
+  const noticeCookie = (name) => `lc_notice=${sealJson(noticeKey, { n: name, e: now() + NOTICE_TTL_MS })}; Path=/; Max-Age=${NOTICE_TTL_MS / 1000}${cookieFlags}`;
+  const clearNoticeCookie = `lc_notice=; Path=/; Max-Age=0${cookieFlags}`;
+
+  function readNotice(req) {
+    const raw = parseCookies(req.headers.cookie).lc_notice;
+    if (!raw) return { notice: null, hadCookie: false };
+    const opened = openJson(noticeKey, raw);
+    const valid = opened && Number.isFinite(opened.e) && opened.e > now() && NOTICES.has(opened.n);
+    return { notice: valid ? opened.n : null, hadCookie: true };
+  }
+
+  // stale is true when the browser sent a session cookie that no longer works.
+  function readSession(req) {
+    const raw = parseCookies(req.headers.cookie).lc_session;
+    if (!raw) return { session: null, stale: false };
+    const session = openSession(sessionKey, raw);
+    if (!session || (session.e !== null && session.e <= now())) return { session: null, stale: true };
+    return { session, stale: false };
+  }
+
+  // CSRF guard for form posts. Browsers set both headers and pages cannot forge them.
+  function isSameOrigin(req) {
+    const origin = req.headers.origin;
+    if (origin && origin !== 'null') return origin === config.publicOrigin;
+    return req.headers['sec-fetch-site'] === 'same-origin';
+  }
+
+  // Returns { status: 'ready', rows }, { status: 'not_ready' }, { status: 'unauthorized' } or { status: 'error' }.
+  async function loadConnections(session) {
+    try {
+      const result = await fetchConnections({ apiBase: config.apiBase, accessToken: session.t });
+      return result.status === 'not_ready' ? { status: 'not_ready' } : { status: 'ready', rows: result.rows };
+    } catch (err) {
+      log.error(`fetching connections failed: ${describeError(err)}`);
+      const status = err instanceof LinkedInError ? err.status : 0;
+      return { status: status === 401 || status === 403 ? 'unauthorized' : 'error' };
+    }
   }
 
   async function handle(req, res) {
     const url = new URL(req.url, config.publicOrigin);
     const route = `${req.method} ${url.pathname}`;
-
-    if (route === 'GET /') return html(res, 200, landingPage({ recipient: config.recipient }));
-    if (route === 'GET /style.css') return send(res, 200, STYLE_CSS, { 'Content-Type': 'text/css; charset=utf-8', 'Cache-Control': 'public, max-age=3600' });
-    if (route === 'GET /admin.js') return send(res, 200, ADMIN_JS, { 'Content-Type': 'text/javascript; charset=utf-8', 'Cache-Control': 'public, max-age=3600' });
-    if (route === 'GET /healthz') return send(res, 200, 'ok', { 'Content-Type': 'text/plain' });
-
-    if (route === 'POST /start') {
-      // Without this, another site could start a sign-in for a colleague who already
-      // consented (LinkedIn then skips the consent screen) under a name it chooses.
-      if (!isSameOrigin(req)) {
-        return html(res, 403, messagePage({ title: 'Start from the sign-in page', message: 'Open the sign-in page and try again.' }));
-      }
-      const form = await readForm(req);
-      const name = cleanName(form.get('name'));
-      if (!name) {
-        return html(res, 400, landingPage({ recipient: config.recipient, error: 'Enter your name.', name: form.get('name') ?? '' }));
-      }
-      prunePendingStates();
-      if (pendingStates.size >= MAX_PENDING_STATES) {
-        return html(res, 503, messagePage({ title: 'Too busy', message: 'Too many sign-ins are in progress. Try again in a few minutes.' }));
-      }
-      const state = crypto.randomBytes(32).toString('base64url');
-      pendingStates.set(state, { name, createdAt: Date.now() });
-      const location = authorizationUrl({ authBase: config.authBase, clientId: config.clientId, redirectUri: config.redirectUri, scope: config.scope, state });
-      return redirect(res, location, { 'Set-Cookie': cookie('lc_state', state, { path: '/auth', maxAge: STATE_TTL_MS / 1000 }) });
+    switch (route) {
+      case 'GET /':
+        return home(req, res);
+      case 'GET /style.css':
+      case 'GET /app.js':
+        return asset(req, res, assets[url.pathname]);
+      case 'GET /healthz':
+        return send(res, 200, 'ok', { 'Content-Type': 'text/plain; charset=utf-8' });
+      case 'POST /start':
+        return start(req, res);
+      case 'GET /auth/linkedin/callback':
+        return callback(req, res, url);
+      case 'GET /connections':
+        return connections(req, res);
+      case 'GET /api/connections':
+        return apiConnections(req, res);
+      case 'GET /connections.xlsx':
+        return xlsx(req, res);
+      case 'POST /sign-out':
+        return signOut(req, res);
+      default:
+        return message(res, 404, { title: 'Page not found', message: 'This page does not exist.', action: { href: '/', label: 'Go to the home page' } });
     }
-
-    if (route === 'GET /auth/linkedin/callback') {
-      const state = url.searchParams.get('state') || '';
-      const cookieState = parseCookies(req.headers.cookie).lc_state || '';
-      const pending = pendingStates.get(state);
-      const clearState = cookie('lc_state', '', { path: '/auth', maxAge: 0 });
-      if (!state || state !== cookieState || !pending || pending.createdAt < Date.now() - STATE_TTL_MS) {
-        return html(res, 400, messagePage({ title: 'This sign-in expired', message: 'A sign-in works once, within 30 minutes of starting it.' }), { 'Set-Cookie': clearState });
-      }
-      pendingStates.delete(state);
-
-      const error = url.searchParams.get('error');
-      if (error) {
-        const cancelled = error === 'user_cancelled_login' || error === 'user_cancelled_authorize';
-        return html(
-          res,
-          cancelled ? 200 : 400,
-          messagePage(
-            cancelled
-              ? { title: 'Nothing was shared', message: 'You stopped before giving permission on LinkedIn.' }
-              : { title: 'LinkedIn sign-in failed', message: `LinkedIn returned an error: ${error}. Try again, and let ${config.recipient} know if it keeps failing.` },
-          ),
-          { 'Set-Cookie': clearState },
-        );
-      }
-
-      const code = url.searchParams.get('code');
-      if (!code) return html(res, 400, messagePage({ title: 'LinkedIn sign-in failed', message: 'LinkedIn did not send a sign-in code.' }), { 'Set-Cookie': clearState });
-
-      let token;
-      try {
-        token = await exchangeCode({ authBase: config.authBase, clientId: config.clientId, clientSecret: config.clientSecret, redirectUri: config.redirectUri, code });
-      } catch (err) {
-        log.error(`token exchange failed: ${err instanceof LinkedInError ? err.message : err?.name}`);
-        return html(res, 502, messagePage({ title: 'LinkedIn sign-in failed', message: `LinkedIn did not complete the sign-in. Try again, and let ${config.recipient} know if it keeps failing.` }), {
-          'Set-Cookie': clearState,
-        });
-      }
-
-      const member = store.add({ name: pending.name, accessToken: token.accessToken, expiresAt: token.expiresAt, scope: token.scope });
-      log.info(`member ${member.id} shared access (scope: ${token.scope || 'none reported'})`);
-      // Fetch in the background so the colleague sees the thanks page right away.
-      track(collect(member.id));
-      const flash = Buffer.from(JSON.stringify({ name: pending.name })).toString('base64url');
-      return redirect(res, '/done', { 'Set-Cookie': [clearState, cookie('lc_done', flash, { path: '/done', maxAge: 600 })] });
-    }
-
-    if (route === 'GET /done') {
-      let flash = null;
-      try {
-        flash = JSON.parse(Buffer.from(parseCookies(req.headers.cookie).lc_done || '', 'base64url').toString('utf8'));
-      } catch {
-        flash = null;
-      }
-      if (!flash) return redirect(res, '/');
-      return html(res, 200, donePage({ recipient: config.recipient, name: String(flash.name ?? '') }));
-    }
-
-    if (url.pathname === '/admin' || url.pathname.startsWith('/admin/')) {
-      if (!isAdmin(req)) {
-        return send(res, 401, 'Sign in required', { 'WWW-Authenticate': 'Basic realm="Shared connections", charset="UTF-8"', 'Content-Type': 'text/plain' });
-      }
-      if (req.method === 'POST' && !isSameOrigin(req)) {
-        return send(res, 403, 'Forbidden', { 'Content-Type': 'text/plain' });
-      }
-      return handleAdmin(req, res, url);
-    }
-
-    return html(res, 404, messagePage({ title: 'Page not found', message: 'This page does not exist.' }));
   }
 
-  async function handleAdmin(req, res, url) {
-    if (req.method === 'GET' && url.pathname === '/admin') {
-      return html(res, 200, adminPage({ startUrl: `${config.publicOrigin}/`, members: store.list(), notice: url.searchParams.get('notice') }));
-    }
-    if (req.method === 'GET' && url.pathname === '/admin/all.xlsx') {
-      const sets = store.list().filter((m) => m.connectionCount != null).map((m) => ({ sharedBy: m.name, rows: store.loadConnections(m.id) }));
-      return sendXlsx(res, await buildWorkbook(sets, { withSharedBy: true }), `LinkedIn connections - all - ${today()}.xlsx`);
-    }
-    const match = /^\/admin\/members\/([0-9a-f-]{36})(\.xlsx|\/fetch|\/delete)$/.exec(url.pathname);
-    const member = match ? store.get(match[1]) : null;
-    if (!member) return html(res, 404, messagePage({ title: 'Not found', message: 'No colleague with this id.', retry: false }));
-    const [, id, action] = match;
-
-    if (req.method === 'GET' && action === '.xlsx') {
-      return sendXlsx(res, await buildWorkbook([{ sharedBy: member.name, rows: store.loadConnections(id) }]), `LinkedIn connections - ${member.name} - ${today()}.xlsx`);
-    }
-    if (req.method === 'POST' && action === '/fetch') {
-      const { member: updated, outcome } = await collect(id);
-      const notices = {
-        fetched: () => `Fetched ${updated.connectionCount} connections for ${updated.name}.`,
-        not_ready: () =>
-          updated.connectionCount == null
-            ? `LinkedIn has no data for ${updated.name} yet.`
-            : `LinkedIn returned no data for ${updated.name}. The previous list is kept.`,
-        error: () => `${updated.name}: ${updated.lastError}`,
-        busy: () => `A fetch for ${member.name} is already running.`,
-        missing: () => `${member.name} was deleted.`,
-      };
-      return redirect(res, `/admin?notice=${encodeURIComponent(notices[outcome]())}`);
-    }
-    if (req.method === 'POST' && action === '/delete') {
-      store.remove(id);
-      return redirect(res, `/admin?notice=${encodeURIComponent(`Deleted ${member.name}'s token and connections.`)}`);
-    }
-    return send(res, 405, 'Method not allowed', { 'Content-Type': 'text/plain' });
+  function home(req, res) {
+    const { session, stale } = readSession(req);
+    if (session) return redirect(res, '/connections');
+    const { notice, hadCookie } = readNotice(req);
+    const cookies = [];
+    if (stale) cookies.push(clearSessionCookie);
+    if (hadCookie) cookies.push(clearNoticeCookie);
+    return html(res, 200, landingPage({ notice, ...site }), cookies.length ? { 'Set-Cookie': cookies } : {});
   }
 
-  function sendXlsx(res, buffer, filename) {
-    const ascii = filename.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_');
-    send(res, 200, buffer, {
-      'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-      'Content-Disposition': `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(filename)}`,
-    });
+  function asset(req, res, { body, type, etag }) {
+    const headers = { 'Content-Type': type, 'Cache-Control': 'no-cache', ETag: etag };
+    if (req.headers['if-none-match'] === etag) return send(res, 304, '', headers);
+    return send(res, 200, body, headers);
+  }
+
+  function start(req, res) {
+    req.resume();
+    // Without this, another site could start a sign-in for a member who already
+    // consented, because LinkedIn then skips the consent screen.
+    if (!isSameOrigin(req)) {
+      return message(res, 403, { title: 'Start from the home page', message: 'Sign-in only starts from this app\'s own page. Open it and try again.' });
+    }
+    const id = crypto.randomBytes(8).toString('hex');
+    const state = `${id}.${crypto.randomBytes(24).toString('base64url')}`;
+    const sealed = sealState(stateKey, { s: state, e: now() + STATE_TTL_MS });
+    const location = authorizationUrl({ authBase: config.authBase, clientId: config.clientId, redirectUri: config.redirectUri, scope: config.scope, state });
+    return redirect(res, location, { 'Set-Cookie': stateCookie(id, sealed, STATE_TTL_MS / 1000) });
+  }
+
+  async function callback(req, res, url) {
+    const state = url.searchParams.get('state') || '';
+    const match = STATE_ID_PATTERN.exec(state);
+    const id = match ? match[1] : null;
+    const cookies = parseCookies(req.headers.cookie);
+    const rawStateCookie = id ? cookies[`lc_state_${id}`] || '' : '';
+    const opened = rawStateCookie ? openState(stateKey, rawStateCookie) : null;
+    const clearState = id ? { 'Set-Cookie': stateCookie(id, '', 0) } : {};
+    const stateActive = Boolean(opened && opened.e > now());
+    if (!id || !stateActive || !safeEqual(opened.s, state)) {
+      // Each sign-in attempt has its own cookie name, so clearing an expired one never affects another attempt.
+      const headers = id && rawStateCookie && !stateActive ? clearState : {};
+      return message(res, 400, { title: 'This sign-in expired', message: 'A sign-in must finish within 30 minutes in the same browser. Start again from the home page.' }, headers);
+    }
+
+    const error = url.searchParams.get('error');
+    if (error) {
+      if (error === 'user_cancelled_login' || error === 'user_cancelled_authorize') {
+        return message(res, 200, { title: 'Sign-in cancelled', message: 'You stopped on LinkedIn before giving permission, so this app has no access to your data.', action: { href: '/', label: 'Start again' } }, clearState);
+      }
+      // Only show error codes that look like LinkedIn's own, never arbitrary text.
+      const code = /^[a-z0-9_]{1,64}$/i.test(error) ? error : 'unknown_error';
+      return message(res, 400, { title: 'LinkedIn sign-in failed', message: `LinkedIn returned the error "${code}". Try again in a moment.` }, clearState);
+    }
+
+    const code = url.searchParams.get('code');
+    if (!code) return message(res, 400, { title: 'LinkedIn sign-in failed', message: 'LinkedIn did not send a sign-in code. Try again.' }, clearState);
+
+    let token;
+    try {
+      token = await exchangeCode({ authBase: config.authBase, clientId: config.clientId, clientSecret: config.clientSecret, redirectUri: config.redirectUri, code });
+    } catch (err) {
+      log.error(`token exchange failed: ${describeError(err)}`);
+      return message(res, 502, { title: 'LinkedIn sign-in failed', message: 'LinkedIn did not complete the sign-in. Try again in a moment.' }, clearState);
+    }
+
+    const sealed = sealSession(sessionKey, { t: token.accessToken, e: token.expiresAt ? Date.parse(token.expiresAt) : null });
+    if (Buffer.byteLength(sessionCookie(sealed)) > MAX_SESSION_COOKIE_BYTES) {
+      log.error(`session cookie would be ${Buffer.byteLength(sessionCookie(sealed))} bytes, over the ${MAX_SESSION_COOKIE_BYTES} byte limit; token discarded`);
+      await revokeToken({ authBase: config.authBase, clientId: config.clientId, clientSecret: config.clientSecret, token: token.accessToken });
+      return message(res, 502, {
+        title: 'Sign-in could not be completed',
+        message: 'LinkedIn returned an access token that is too large to keep in a browser cookie, so this app discarded it. Try again later.',
+      }, clearState);
+    }
+    log.info(`sign-in completed (scope: ${token.scope || 'none reported'})`);
+    return redirect(res, '/connections', { 'Set-Cookie': [clearState['Set-Cookie'], sessionCookie(sealed)] });
+  }
+
+  function connections(req, res) {
+    const { session, stale } = readSession(req);
+    if (!session) return redirect(res, '/', stale ? { 'Set-Cookie': [clearSessionCookie, noticeCookie('expired')] } : {});
+    return html(res, 200, connectionsPage(site));
+  }
+
+  async function apiConnections(req, res) {
+    const { session, stale } = readSession(req);
+    if (!session) {
+      return json(res, 401, { status: 'unauthenticated' }, stale ? { 'Set-Cookie': [clearSessionCookie, noticeCookie('expired')] } : {});
+    }
+    const result = await loadConnections(session);
+    switch (result.status) {
+      case 'ready':
+        return json(res, 200, { status: 'ready', count: result.rows.length, preview: result.rows.slice(0, PREVIEW_ROWS).map(previewRow) });
+      case 'not_ready':
+        return json(res, 200, { status: 'not_ready' });
+      case 'unauthorized':
+        return json(res, 401, { status: 'unauthorized', message: UNAUTHORIZED_MESSAGE }, { 'Set-Cookie': clearSessionCookie });
+      default:
+        return json(res, 502, { status: 'error', message: ERROR_MESSAGE });
+    }
+  }
+
+  async function xlsx(req, res) {
+    // Link clicks and typed URLs are navigations; the page script uses fetch.
+    const navigate = req.headers['sec-fetch-mode'] === 'navigate';
+    const { session, stale } = readSession(req);
+    if (!session) {
+      const headers = stale ? { 'Set-Cookie': [clearSessionCookie, noticeCookie('expired')] } : {};
+      return navigate ? redirect(res, '/', headers) : json(res, 401, { status: 'unauthenticated' }, headers);
+    }
+    const result = await loadConnections(session);
+    if (result.status === 'ready') {
+      const buffer = await buildWorkbook(result.rows);
+      return send(res, 200, buffer, {
+        'Content-Type': XLSX_TYPE,
+        'Content-Disposition': `attachment; filename="LinkedIn connections - ${today()}.xlsx"`,
+        'Content-Length': buffer.length,
+      });
+    }
+    const problem = {
+      not_ready: { code: 409, title: 'LinkedIn is still preparing your data', message: NOT_READY_MESSAGE, action: { href: '/connections', label: 'Back to your connections' } },
+      unauthorized: { code: 401, title: 'Your session has ended', message: UNAUTHORIZED_MESSAGE, action: { href: '/', label: 'Sign in again' }, headers: { 'Set-Cookie': clearSessionCookie } },
+      error: { code: 502, title: 'Could not reach LinkedIn', message: ERROR_MESSAGE, action: { href: '/connections', label: 'Back to your connections' } },
+    }[result.status];
+    if (navigate) return message(res, problem.code, problem, problem.headers);
+    return json(res, problem.code, { status: result.status, message: problem.message }, problem.headers);
+  }
+
+  async function signOut(req, res) {
+    req.resume();
+    if (!isSameOrigin(req)) {
+      return message(res, 403, { title: 'Sign out from this app', message: 'Sign-out only works from this app\'s own pages. Open it and try again.' });
+    }
+    const { session } = readSession(req);
+    let revoked = false;
+    if (session) {
+      const result = await revokeToken({ authBase: config.authBase, clientId: config.clientId, clientSecret: config.clientSecret, token: session.t });
+      revoked = result.ok;
+      if (!result.ok) log.error(`token revocation failed (status ${result.status})`);
+    }
+    return redirect(res, '/', { 'Set-Cookie': [clearSessionCookie, noticeCookie(revoked ? 'revoked' : 'signed_out')] });
   }
 
   const server = http.createServer((req, res) => {
     handle(req, res).catch((err) => {
-      log.error(`request failed: ${err?.name}: ${err?.message}`);
-      if (!res.headersSent) html(res, 500, messagePage({ title: 'Something went wrong', message: 'Try again in a moment.' }));
+      log.error(`request failed: ${describeError(err)}`);
+      if (!res.headersSent) message(res, 500, { title: 'Something went wrong', message: 'Try again in a moment.' });
       else res.end();
     });
   });
 
-  return { server, store, collect, retryWaiting, idle };
+  return { server };
 }
 
-function sha256(value) {
-  return crypto.createHash('sha256').update(String(value), 'utf8').digest();
+// Logs only app-defined error codes and numeric statuses, never provider response text or request data.
+function describeError(err) {
+  if (err instanceof LinkedInError) return `${err.code} (${err.status})`;
+  const cause = err?.cause?.code ? ` (${err.cause.code})` : '';
+  return `${err?.name || 'Error'}${cause}`;
 }
 
 function today() {
   return new Date().toISOString().slice(0, 10);
-}
-
-function cleanName(value) {
-  return String(value ?? '')
-    .replace(/[\u0000-\u001f\u007f]/g, '')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, 100);
 }
 
 function parseCookies(header = '') {
@@ -343,24 +394,19 @@ function parseCookies(header = '') {
   return out;
 }
 
-async function readForm(req, limit = 10_000) {
-  let body = '';
-  for await (const chunk of req) {
-    body += chunk;
-    if (body.length > limit) throw new Error('form too large');
-  }
-  return new URLSearchParams(body);
-}
-
 // Run directly: node src/server.js
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const config = loadConfig();
-  const app = createApp(config);
-  app.server.listen(config.port, config.host, () => {
+  const { server } = createApp(config);
+  server.listen(config.port, config.host, () => {
     console.info(`Listening on http://${config.host}:${config.port}, public URL ${config.publicOrigin}`);
     console.info(`LinkedIn redirect URL to register: ${config.redirectUri}`);
   });
-  if (config.retryMinutes > 0) {
-    setInterval(() => app.retryWaiting().catch((err) => console.error(`retry failed: ${err?.name}`)), config.retryMinutes * 60_000).unref();
-  }
+  const shutdown = () => {
+    server.close(() => process.exit(0));
+    server.closeIdleConnections();
+    setTimeout(() => process.exit(0), 5000).unref();
+  };
+  process.once('SIGTERM', shutdown);
+  process.once('SIGINT', shutdown);
 }

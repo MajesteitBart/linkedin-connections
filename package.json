@@ -2,7 +2,13 @@
   "name": "linkedin-connections",
   "version": "0.1.0",
   "private": true,
-  "description": "Sign-in page where colleagues share their LinkedIn connections through the Member Data Portability (3rd Party) API.",
+  "description": "Self-service web app to export your LinkedIn connections as Excel through the Member Data Portability API, with zero server storage.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/MajesteitBart/linkedin-connections.git"
+  },
+  "homepage": "https://github.com/MajesteitBart/linkedin-connections",
   "type": "module",
   "main": "src/server.js",
   "engines": {

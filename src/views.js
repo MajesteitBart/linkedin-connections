@@ -1,283 +1,504 @@
-// HTML pages. Every dynamic value goes through esc().
+// HTML pages, the stylesheet and the browser script. Every dynamic value in HTML goes through esc().
+
+export const PERMITTED_SERVICES_URL = 'https://www.linkedin.com/mypreferences/d/data-sharing-for-permitted-services';
 
 export function esc(value) {
   return String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 }
 
-function layout(title, body, { script } = {}) {
+function footer({ repoUrl, commitSha }) {
+  const commit = commitSha
+    ? `<a href="${esc(`${repoUrl}/commit/${commitSha}`)}">Commit ${esc(commitSha.slice(0, 7))}</a>`
+    : '';
+  return `<footer class="site-footer">
+	<a href="${esc(repoUrl)}">Open-source on GitHub</a>
+	${commit}
+</footer>`;
+}
+
+function layout(title, main, { repoUrl, commitSha, script = false }) {
   return `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
 <meta name="robots" content="noindex, nofollow">
 <title>${esc(title)}</title>
 <link rel="stylesheet" href="/style.css">
-${script ? `<script src="${script}" defer></script>` : ''}
+${script ? '<script src="/app.js" defer></script>' : ''}
 </head>
 <body>
-${body}
+${main}
+${footer({ repoUrl, commitSha })}
 </body>
 </html>`;
 }
 
-function card(inner) {
-  return `<main class="card">${inner}</main>`;
-}
+const permittedServicesLink = (label, { newTab = false } = {}) =>
+  `<a href="${PERMITTED_SERVICES_URL}"${newTab ? ' target="_blank" rel="noopener noreferrer"' : ''}>${label}</a>`;
 
-export function landingPage({ recipient, error, name = '' }) {
+// Fixed texts for the one-shot lc_notice cookie set by sign-out or session expiry.
+const NOTICES = {
+  revoked: 'You are signed out. Your session cookie is cleared and LinkedIn revoked the access token.',
+  signed_out: `You are signed out and your session cookie is cleared. To also withdraw LinkedIn's permission, remove this app in ${permittedServicesLink("LinkedIn's Permitted Services settings")}.`,
+  expired: 'Your session has ended. Continue with LinkedIn to sign in again. If you approved this app before, it takes one click.',
+};
+
+export function landingPage({ notice = null, repoUrl, commitSha }) {
+  const noticeHtml = NOTICES[notice] ? `<p class="notice" role="status">${NOTICES[notice]}</p>` : '';
   return layout(
-    `Share your LinkedIn connections with ${recipient}`,
-    card(`
-<h1>Share your LinkedIn connections with ${esc(recipient)}</h1>
-<p class="lead">Sign in with LinkedIn to give ${esc(recipient)} a copy of your connections list.</p>
+    'Export your LinkedIn connections',
+    `<main class="card">
+${noticeHtml}
+<h1>Export your LinkedIn connections</h1>
+<p class="lead">Sign in with LinkedIn and download your connections as an Excel file. Your data passes through this app without being stored.</p>
 
-<h2>What ${esc(recipient)} receives</h2>
-<p>For each of your connections: their name, company, position, the date you connected and a link to their profile. Their email address is included only when that connection allows LinkedIn to export it.</p>
-
-<h2>Good to know</h2>
-<ul>
-	<li>LinkedIn's consent screen asks for access to your LinkedIn data in general, because LinkedIn has no permission for connections alone. This page only downloads your connections list.</li>
-	<li>LinkedIn offers this only to members in the European Economic Area.</li>
-	<li>You can withdraw access in your LinkedIn data privacy settings at any time, and ask ${esc(recipient)} to delete the copy.</li>
-</ul>
-
-<form method="post" action="/start" class="start">
-	<label for="name">Your name</label>
-	<p class="hint" id="name-hint">So ${esc(recipient)} knows whose list this is.</p>
-	${error ? `<p class="error" id="name-error" role="alert">${esc(error)}</p>` : ''}
-	<input id="name" name="name" type="text" autocomplete="name" maxlength="100" required value="${esc(name)}"
-		aria-describedby="name-hint${error ? ' name-error' : ''}"${error ? ' aria-invalid="true"' : ''}>
-	<button type="submit">Continue with LinkedIn</button>
+<form method="post" action="/start" class="start" data-busy-label="Redirecting to LinkedIn...">
+	<button type="submit" class="button primary">Continue with LinkedIn</button>
 </form>
-`),
-  );
-}
 
-export function donePage({ recipient, name }) {
-  const greeting = name ? `Thanks, ${esc(name)}` : 'Thanks';
-  return layout(
-    greeting,
-    card(`<h1>${greeting}</h1>
-<p class="lead">You gave ${esc(recipient)} access to your LinkedIn connections list. There is nothing else you need to do.</p>
-<p class="muted">You can close this page.</p>`),
-  );
-}
-
-export function messagePage({ title, message, retry = true }) {
-  return layout(
-    title,
-    card(`<h1>${esc(title)}</h1><p class="lead">${esc(message)}</p>${retry ? '<p><a class="button" href="/">Start again</a></p>' : ''}`),
-  );
-}
-
-const STATUS_LABELS = { ready: 'Ready', waiting: 'Waiting for LinkedIn', error: 'Needs attention' };
-
-function fmtDate(iso) {
-  return iso ? new Date(iso).toISOString().slice(0, 10) : '';
-}
-
-function fmtDateTime(iso) {
-  return iso ? new Date(iso).toISOString().slice(0, 16).replace('T', ' ') + ' UTC' : '';
-}
-
-export function adminPage({ startUrl, members, notice }) {
-  const ready = members.filter((m) => m.connectionCount != null);
-  const rows = members
-    .map(
-      (m) => `
-<tr>
-	<td data-label="Name">${esc(m.name)}</td>
-	<td data-label="Shared on" class="nowrap">${esc(fmtDate(m.sharedAt))}</td>
-	<td data-label="Status"><span class="status status-${esc(m.status)}">${esc(STATUS_LABELS[m.status] ?? m.status)}</span>${
-        m.lastError ? `<br><span class="muted small">${esc(m.lastError)}</span>` : ''
-      }</td>
-	<td data-label="Connections" class="num">${m.connectionCount == null ? '<span class="muted">Not yet</span>' : esc(m.connectionCount.toLocaleString('en-US'))}</td>
-	<td data-label="Last checked" class="nowrap">${esc(fmtDateTime(m.lastCheckedAt))}</td>
-	<td data-label="Token expires" class="nowrap">${esc(fmtDate(m.tokenExpiresAt))}</td>
-	<td><div class="actions">
-		${m.connectionCount != null ? `<a class="button secondary small" href="/admin/members/${esc(m.id)}.xlsx">Download</a>` : ''}
-		<form method="post" action="/admin/members/${esc(m.id)}/fetch" data-busy-label="Fetching…"><button class="secondary small" type="submit">Fetch again</button></form>
-		<form method="post" action="/admin/members/${esc(m.id)}/delete" data-confirm="Delete ${esc(m.name)}'s token and connections? This cannot be undone."><button class="danger small" type="submit">Delete</button></form>
-	</div></td>
-</tr>`,
-    )
-    .join('');
-
-  const total = ready.reduce((sum, m) => sum + m.connectionCount, 0);
-  return layout(
-    'Shared connections',
-    `<main class="wide">
-<header class="admin-header">
-	<div>
-		<h1>Shared connections</h1>
-		<p class="muted">${members.length === 1 ? '1 colleague has' : `${members.length} colleagues have`} signed in. ${ready.length} ${
-      ready.length === 1 ? 'list is' : 'lists are'
-    } ready, with ${total.toLocaleString('en-US')} connections in total.</p>
-	</div>
-	${ready.length ? '<a class="button" href="/admin/all.xlsx">Download all</a>' : ''}
-</header>
-${notice ? `<p class="notice" role="status">${esc(notice)}</p>` : ''}
-${
-  members.length
-    ? `<table>
-<thead><tr><th>Name</th><th>Shared on</th><th>Status</th><th class="num">Connections</th><th>Last checked</th><th>Token expires</th><th><span class="visually-hidden">Actions</span></th></tr></thead>
-<tbody>${rows}</tbody>
-</table>`
-    : `<p class="empty">Nobody has shared their connections yet.</p>`
-}
-<p class="share-link">Send colleagues this link: <a href="${esc(startUrl)}">${esc(startUrl)}</a></p>
-<p class="muted small">Lists that are waiting for LinkedIn are checked again automatically.</p>
+<h2>How your data is handled</h2>
+<ul class="facts">
+	<li>Your LinkedIn access token is kept only in an encrypted browser-session cookie. Click Sign out and wait for the confirmation to clear it right away. Some browsers with session restore keep session cookies when reopened, and every app restart ends all sessions.</li>
+	<li>This app has no database, no file storage and no admin panel. Your connections are fetched into memory when you ask for them and sent straight to you.</li>
+	<li>LinkedIn's consent screen asks for broad access to your data, because its Digital Markets Act permission has no option for connections alone. This app only requests your connections.</li>
+	<li>LinkedIn offers this only to members in the European Economic Area.</li>
+	<li>You can remove this app at any time in ${permittedServicesLink("LinkedIn's Permitted Services settings")}.</li>
+	<li>The code is open source, so you can <a href="${esc(repoUrl)}">check all of this on GitHub</a>.</li>
+</ul>
 </main>`,
-    { script: '/admin.js' },
+    { repoUrl, commitSha, script: true },
   );
 }
 
-export const ADMIN_JS = `document.addEventListener('submit', (event) => {
-  const form = event.target;
-  const message = form.getAttribute('data-confirm');
-  if (message && !window.confirm(message)) {
+export function connectionsPage({ repoUrl, commitSha }) {
+  return layout(
+    'Your LinkedIn connections',
+    `<main class="card">
+<header class="page-header">
+	<h1>Your LinkedIn connections</h1>
+	<form method="post" action="/sign-out" data-busy-label="Signing out...">
+		<button type="submit" class="button secondary">Sign out</button>
+	</form>
+</header>
+
+<section id="status" class="status" aria-live="polite">
+	<p class="state-line js-only"><span class="pulse" aria-hidden="true"></span>Checking LinkedIn for your connections...</p>
+	<noscript><p>This page needs JavaScript to check LinkedIn. You can still <a href="/connections.xlsx">download the Excel file directly</a>.</p></noscript>
+</section>
+
+<div class="aftercare">
+	<p><span data-active-only>Done exporting? Click Sign out above to clear your session cookie, or remove this app in </span><span data-ended-only hidden>You can check or remove this app in </span>${permittedServicesLink("LinkedIn's Permitted Services settings", { newTab: true })}.</p>
+</div>
+</main>`,
+    { repoUrl, commitSha, script: true },
+  );
+}
+
+// action: { href, label } for one primary link, or null for none.
+export function messagePage({ title, message, action = { href: '/', label: 'Start again' }, repoUrl, commitSha }) {
+  const actionHtml = action ? `<p class="actions"><a class="button primary" href="${esc(action.href)}">${esc(action.label)}</a></p>` : '';
+  return layout(title, `<main class="card">
+<h1>${esc(title)}</h1>
+<p class="lead">${esc(message)}</p>
+${actionHtml}
+</main>`, { repoUrl, commitSha });
+}
+
+// Runs in the browser. Served as /app.js; kept as a real function so it is syntax checked.
+function browserApp() {
+  'use strict';
+
+  // Shows content that only makes sense with scripts on, such as the loading line.
+  document.documentElement.classList.add('js');
+
+  // Submit buttons show a busy label and cannot be pressed twice.
+  for (const form of document.querySelectorAll('form[data-busy-label]')) {
+    const button = form.querySelector('button[type="submit"]');
+    if (!button) continue;
+    const label = button.textContent;
+    form.addEventListener('submit', () => {
+      button.disabled = true;
+      button.textContent = form.dataset.busyLabel;
+    });
+    // The back button can restore this page from the browser cache with the busy label still on.
+    window.addEventListener('pageshow', (event) => {
+      if (!event.persisted) return;
+      button.disabled = false;
+      button.textContent = label;
+    });
+  }
+
+  const region = document.getElementById('status');
+  if (!region) return;
+
+  const POLL_MS = 20000;
+  let timer = 0;
+  let checking = false;
+  let checkWhenVisible = false;
+  let waitingForSnapshot = false;
+  let view = 'loading';
+
+  function scheduleCheck() {
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      if (document.hidden) checkWhenVisible = true;
+      else check();
+    }, POLL_MS);
+  }
+
+  function el(tag, props, ...children) {
+    const node = document.createElement(tag);
+    for (const [key, value] of Object.entries(props || {})) {
+      if (value == null || value === false) continue;
+      if (key === 'class') node.className = value;
+      else if (key === 'text') node.textContent = value;
+      else if (key.startsWith('on')) node.addEventListener(key.slice(2), value);
+      else node.setAttribute(key, value === true ? '' : String(value));
+    }
+    for (const child of children) if (child != null && child !== false) node.append(child);
+    return node;
+  }
+
+  const show = (name, ...nodes) => {
+    view = name;
+    region.replaceChildren(...nodes);
+  };
+
+  const timeText = (date) => date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+
+  // aria-live="off" keeps screen readers from announcing the clock every 20 seconds.
+  const lastChecked = (date) =>
+    el('p', { class: 'muted small checked', 'aria-live': 'off' }, 'Last checked at ', el('time', { datetime: date.toISOString(), text: timeText(date) }), '.');
+
+  const checkButton = (label, primary = false) =>
+    el('button', { type: 'button', class: `button ${primary ? 'primary' : 'secondary'}`, 'data-check': label, onclick: () => check(), text: label });
+
+  function setChecking(on) {
+    for (const button of region.querySelectorAll('button[data-check]')) {
+      button.disabled = on;
+      button.textContent = on ? 'Checking...' : button.dataset.check;
+    }
+  }
+
+  async function check() {
+    if (checking) return;
+    checking = true;
+    checkWhenVisible = false;
+    clearTimeout(timer);
+    setChecking(true);
+    let body = null;
+    try {
+      const res = await fetch('/api/connections', { headers: { Accept: 'application/json' }, cache: 'no-store' });
+      body = await res.json().catch(() => null);
+    } catch {
+      body = null;
+    }
+    checking = false;
+    const now = new Date();
+    const status = body && body.status;
+    if (status === 'unauthenticated') {
+      window.location.assign('/');
+    } else if (status === 'ready') {
+      waitingForSnapshot = false;
+      renderReady(body, now);
+    } else if (status === 'not_ready') {
+      waitingForSnapshot = true;
+      renderWaiting(now);
+      scheduleCheck();
+    } else if (status === 'unauthorized') {
+      waitingForSnapshot = false;
+      renderUnauthorized(body.message);
+    } else {
+      const msg = body && body.message ? body.message : 'Could not reach this app. Check your internet connection and try again.';
+      renderError(msg, now, waitingForSnapshot);
+      if (waitingForSnapshot) scheduleCheck();
+    }
+  }
+
+  // Polling pauses while the tab is hidden and resumes when it is visible again.
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && checkWhenVisible) check();
+  });
+
+  function renderWaiting(now) {
+    const time = region.querySelector('.checked time');
+    if (view === 'waiting' && time) {
+      time.dateTime = now.toISOString();
+      time.textContent = timeText(now);
+      setChecking(false);
+      return;
+    }
+    show(
+      'waiting',
+      el('p', { class: 'state-line' }, el('span', { class: 'pulse', 'aria-hidden': 'true' }), 'Waiting for LinkedIn'),
+      el('p', { text: 'LinkedIn is preparing a copy of your data. The first time, this usually takes a few minutes. This page checks again every 20 seconds.' }),
+      el('p', { text: 'You can also close your browser and come back later. Signing in again takes one click.' }),
+      el('div', { class: 'actions' }, checkButton('Check now')),
+      lastChecked(now),
+    );
+  }
+
+  function renderReady(body, now) {
+    const count = Number(body.count) || 0;
+    const rows = Array.isArray(body.preview) ? body.preview : [];
+    if (count === 0) {
+      show(
+        'empty',
+        el('p', { class: 'count', text: 'No connections found' }),
+        el('p', { text: 'LinkedIn returned an empty connections list for your account. If that looks wrong, refresh in a few minutes.' }),
+        el('div', { class: 'actions' }, checkButton('Refresh')),
+        lastChecked(now),
+      );
+      return;
+    }
+    const download = el('a', { class: 'button primary', href: '/connections.xlsx', onclick: downloadExcel, text: 'Download Excel (.xlsx)' });
+    const columns = [
+      ['firstName', 'First name'],
+      ['lastName', 'Last name'],
+      ['company', 'Company'],
+      ['position', 'Position'],
+      ['connectedOn', 'Connected on'],
+    ];
+    const table = el(
+      'table',
+      { class: 'preview' },
+      el('thead', null, el('tr', null, ...columns.map(([, label]) => el('th', { scope: 'col', text: label })))),
+      el('tbody', null, ...rows.map((row) => el('tr', null, ...columns.map(([key, label]) => el('td', { 'data-label': label, class: key === 'connectedOn' ? 'date' : null, text: String(row[key] ?? '') }))))),
+    );
+    const more = count > rows.length ? `Showing the first ${rows.length} of ${count.toLocaleString('en-US')}.` : 'Showing all of them.';
+    show(
+      'ready',
+      el('p', { class: 'count', text: `${count.toLocaleString('en-US')} ${count === 1 ? 'connection' : 'connections'} ready` }),
+      el('div', { class: 'actions' }, download, checkButton('Refresh')),
+      el('p', { id: 'download-error', class: 'error-box', hidden: true }),
+      el(
+        'div',
+        { class: 'preview-block', 'aria-live': 'off' },
+        el('h2', { text: 'Preview' }),
+        el('p', { class: 'muted small', text: `${more} The Excel file also has email addresses and profile links where LinkedIn includes them.` }),
+        table,
+      ),
+      lastChecked(now),
+    );
+  }
+
+  function renderError(message, now, autoRetry = false) {
+    const retryNote = autoRetry ? el('p', { class: 'muted small', text: 'Checking again automatically every 20 seconds.' }) : null;
+    show(
+      'error',
+      el('div', { class: 'error-box' }, el('p', { class: 'error-title', text: 'Could not load your connections' }), el('p', { text: message })),
+      el('div', { class: 'actions' }, checkButton('Try again', true)),
+      retryNote,
+      lastChecked(now),
+    );
+  }
+
+  function renderUnauthorized(message) {
+    clearTimeout(timer);
+    const signOutForm = document.querySelector('.page-header form');
+    if (signOutForm) signOutForm.hidden = true;
+    for (const node of document.querySelectorAll('[data-active-only]')) node.hidden = true;
+    for (const node of document.querySelectorAll('[data-ended-only]')) node.hidden = false;
+    show(
+      'unauthorized',
+      el(
+        'div',
+        { class: 'error-box' },
+        el('p', { class: 'error-title', text: 'Your session has ended' }),
+        el('p', { text: message || 'LinkedIn refused access to your connections. Sign in again.' }),
+      ),
+      el('div', { class: 'actions' }, el('a', { class: 'button primary', href: '/', text: 'Sign in again' })),
+    );
+  }
+
+  // Downloads through fetch so a failure shows inline instead of on a separate page.
+  async function downloadExcel(event) {
+    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
     event.preventDefault();
-    return;
+    const link = event.currentTarget;
+    if (link.getAttribute('aria-disabled') === 'true') return;
+    const error = document.getElementById('download-error');
+    error.hidden = true;
+    error.textContent = '';
+    const label = link.textContent;
+    link.setAttribute('aria-disabled', 'true');
+    link.textContent = 'Preparing Excel...';
+    try {
+      let res = null;
+      try {
+        res = await fetch(link.href, { cache: 'no-store' });
+      } catch {
+        throw new Error('The download failed. Check your internet connection and try again.');
+      }
+      if (!res.ok) {
+        const body = await res.json().catch(() => null);
+        if (body && body.status === 'unauthenticated') {
+          window.location.assign('/');
+          return;
+        }
+        if (body && body.status === 'unauthorized') {
+          renderUnauthorized(body.message);
+          return;
+        }
+        throw new Error(body && body.message ? body.message : 'The download failed. Try again in a moment.');
+      }
+      const blob = await res.blob();
+      const match = /filename="([^"]+)"/.exec(res.headers.get('Content-Disposition') || '');
+      const url = URL.createObjectURL(blob);
+      const save = el('a', { href: url, download: match ? match[1] : 'LinkedIn connections.xlsx', hidden: true });
+      document.body.append(save);
+      save.click();
+      save.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 30000);
+    } catch (err) {
+      error.textContent = err.message;
+      error.hidden = false;
+    } finally {
+      link.removeAttribute('aria-disabled');
+      link.textContent = label;
+    }
   }
-  const busyLabel = form.getAttribute('data-busy-label');
-  const button = form.querySelector('button');
-  if (busyLabel && button) {
-    button.disabled = true;
-    button.textContent = busyLabel;
-  }
-});
-`;
+
+  check();
+}
+
+export const APP_JS = `(${browserApp.toString()})();\n`;
 
 export const STYLE_CSS = `:root {
-  --bg: #f6f6f4;
+  --bg: #f5f5f2;
   --surface: #ffffff;
-  --text: #1c1c1a;
-  --muted: #5f5f5a;
-  --border: #dcdcd6;
+  --text: #1b1b19;
+  --muted: #5c5c57;
+  --border: #dddcd6;
+  --link: #0a66c2;
   --primary: #0a66c2;
   --primary-hover: #004182;
-  --primary-text: #ffffff;
+  --on-primary: #ffffff;
+  --secondary-bg: #e8f1fb;
+  --secondary-hover: #d3e5f8;
+  --secondary-text: #0a56a3;
   --danger: #b3261e;
   --error-bg: #fdecea;
   --notice-bg: #e8f1fb;
-  --ready: #1e7a3c;
-  --waiting: #8a5a00;
+  --focus: #0a66c2;
   color-scheme: light;
 }
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #161615;
-    --surface: #20201f;
-    --text: #ececea;
-    --muted: #a3a39d;
-    --border: #3a3a37;
-    --primary: #70b5f9;
-    --primary-hover: #9ccbfb;
-    --primary-text: #0b1b2b;
-    --danger: #f2b8b5;
-    --error-bg: #3b1d1b;
-    --notice-bg: #1b2a3a;
-    --ready: #7fd49a;
-    --waiting: #f0c36a;
+    --bg: #141413;
+    --surface: #1e1e1c;
+    --text: #ecebe6;
+    --muted: #a8a79f;
+    --border: #3a3936;
+    --link: #78b8f8;
+    --primary: #78b8f8;
+    --primary-hover: #a3cefb;
+    --on-primary: #0a1a2b;
+    --secondary-bg: #1f3247;
+    --secondary-hover: #29425d;
+    --secondary-text: #a9d0fa;
+    --danger: #f4aca6;
+    --error-bg: #3a1f1d;
+    --notice-bg: #1d2e40;
+    --focus: #78b8f8;
     color-scheme: dark;
   }
 }
 * { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
 body {
   margin: 0;
-  padding: 48px 16px;
+  padding: 56px 16px 32px;
   background: var(--bg);
   color: var(--text);
   font: 16px/1.55 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
 }
-.card, .wide {
+.card {
+  max-width: 640px;
   margin: 0 auto;
   background: var(--surface);
   border: 1px solid var(--border);
-  border-radius: 12px;
-  padding: 32px;
+  border-radius: 14px;
+  padding: 36px 40px;
 }
-.card { max-width: 560px; }
-.wide { max-width: 1100px; }
-h1 { font-size: 1.6rem; line-height: 1.25; margin: 0 0 12px; }
-h2 { font-size: 1rem; margin: 28px 0 6px; }
+h1 { font-size: 1.75rem; line-height: 1.2; letter-spacing: -0.01em; margin: 0 0 12px; }
+h2 { font-size: 1rem; line-height: 1.3; margin: 32px 0 8px; }
 p, ul { margin: 0 0 12px; }
 ul { padding-left: 20px; }
-li { margin-bottom: 6px; }
-.lead { font-size: 1.05rem; }
+li { margin-bottom: 8px; }
+li:last-child { margin-bottom: 0; }
+a { color: var(--link); text-underline-offset: 2px; }
+:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+.lead { font-size: 1.0625rem; }
 .muted { color: var(--muted); }
 .small { font-size: 0.875rem; }
-a { color: var(--primary); }
-.start { margin-top: 28px; padding-top: 24px; border-top: 1px solid var(--border); }
-label { display: block; font-weight: 600; }
-.hint { color: var(--muted); font-size: 0.9rem; margin: 2px 0 8px; }
-input[type="text"] {
-  display: block;
-  width: 100%;
-  min-height: 44px;
-  padding: 10px 12px;
-  font: inherit;
-  color: var(--text);
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-}
-input[type="text"]:focus-visible { outline: 3px solid var(--primary); outline-offset: 1px; border-color: var(--primary); }
-input[aria-invalid="true"] { border-color: var(--danger); }
-.error { color: var(--danger); background: var(--error-bg); padding: 8px 12px; border-radius: 8px; font-size: 0.9rem; }
-.notice { background: var(--notice-bg); padding: 10px 14px; border-radius: 8px; }
-button, .button {
+.notice { background: var(--notice-bg); border-radius: 10px; padding: 12px 16px; margin-bottom: 24px; }
+.button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   min-height: 44px;
-  margin-top: 16px;
-  padding: 10px 20px;
+  padding: 10px 22px;
   font: inherit;
   font-weight: 600;
-  color: var(--primary-text);
-  background: var(--primary);
-  border: 1px solid var(--primary);
-  border-radius: 999px;
+  line-height: 1.2;
+  text-align: center;
   text-decoration: none;
+  border: 0;
+  border-radius: 999px;
   cursor: pointer;
+  transition: background-color 120ms ease;
 }
-.start button { width: 100%; }
-button:hover, .button:hover { background: var(--primary-hover); border-color: var(--primary-hover); }
-button:focus-visible, .button:focus-visible, a:focus-visible { outline: 3px solid var(--primary); outline-offset: 2px; }
-button.secondary, .button.secondary { color: var(--primary); background: transparent; }
-button.secondary:hover, .button.secondary:hover { color: var(--primary-text); background: var(--primary-hover); }
-button:disabled { opacity: 0.7; cursor: progress; }
-button.danger { color: var(--danger); background: transparent; border-color: var(--danger); }
-button.danger:hover { color: var(--surface); background: var(--danger); }
-.small.button, button.small { min-height: 36px; margin-top: 0; padding: 6px 14px; font-size: 0.875rem; white-space: nowrap; }
-.admin-header { display: flex; flex-wrap: wrap; gap: 16px; align-items: flex-start; justify-content: space-between; margin-bottom: 16px; }
-.admin-header .button { margin-top: 0; }
-table { width: 100%; border-collapse: collapse; margin: 8px 0 20px; }
-th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
-th { font-size: 0.85rem; color: var(--muted); font-weight: 600; }
-.num { text-align: right; font-variant-numeric: tabular-nums; }
-.nowrap { white-space: nowrap; }
-.actions { display: flex; flex-wrap: nowrap; gap: 8px; justify-content: flex-end; }
-.share-link { overflow-wrap: anywhere; }
-.actions form { margin: 0; }
-.status { font-weight: 600; }
-.status-ready { color: var(--ready); }
-.status-waiting { color: var(--waiting); }
-.status-error { color: var(--danger); }
-.empty { padding: 24px 0; color: var(--muted); }
-.visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
-@media (max-width: 760px) {
+.button.primary { background: var(--primary); color: var(--on-primary); }
+.button.primary:hover { background: var(--primary-hover); }
+.button.secondary { background: var(--secondary-bg); color: var(--secondary-text); }
+.button.secondary:hover { background: var(--secondary-hover); }
+.button:disabled, .button[aria-disabled="true"] { opacity: 0.7; cursor: progress; }
+.start { margin: 24px 0 8px; }
+.start .button { min-width: 260px; }
+.page-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px 16px; margin-bottom: 24px; }
+.page-header h1 { margin: 0; }
+.page-header form { margin: 0; }
+.status { min-height: 96px; }
+html:not(.js) .js-only { display: none; }
+.state-line { display: flex; align-items: center; gap: 10px; font-weight: 600; font-size: 1.0625rem; }
+.pulse { flex: none; width: 10px; height: 10px; border-radius: 50%; background: var(--primary); animation: pulse 1.6s ease-in-out infinite; }
+@keyframes pulse { 0%, 100% { opacity: 0.35; transform: scale(0.8); } 50% { opacity: 1; transform: scale(1); } }
+.count { font-size: 1.375rem; font-weight: 650; line-height: 1.3; margin-bottom: 4px; }
+.actions { display: flex; flex-wrap: wrap; gap: 12px; margin: 16px 0; }
+.error-box { background: var(--error-bg); border-radius: 10px; padding: 14px 16px; margin-bottom: 4px; }
+.error-box p:last-child { margin-bottom: 0; }
+.error-title { color: var(--danger); font-weight: 650; margin-bottom: 4px; }
+.error-box[hidden] { display: none; }
+.preview-block h2 { margin-top: 24px; }
+table.preview { width: 100%; border-collapse: collapse; font-size: 0.9rem; margin-bottom: 12px; }
+.preview th, .preview td { text-align: left; vertical-align: top; padding: 8px 12px 8px 0; border-bottom: 1px solid var(--border); overflow-wrap: break-word; }
+.preview th { color: var(--muted); font-size: 0.8rem; font-weight: 600; }
+.preview td.date { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.checked { margin: 0; }
+.aftercare { margin-top: 28px; padding-top: 20px; border-top: 1px solid var(--border); color: var(--muted); font-size: 0.9rem; }
+.aftercare p { margin: 0; }
+.site-footer { max-width: 640px; margin: 20px auto 0; display: flex; flex-wrap: wrap; justify-content: center; gap: 4px 24px; font-size: 0.875rem; }
+.site-footer a { color: var(--muted); }
+@media (prefers-reduced-motion: reduce) {
+  .pulse { animation: none; opacity: 0.8; }
+  .button { transition: none; }
+}
+@media (max-width: 600px) {
   body { padding: 16px; }
-  .card, .wide { padding: 20px; }
-  thead { display: none; }
-  table, tbody, tr, td { display: block; width: 100%; }
-  tr { border-bottom: 1px solid var(--border); padding: 8px 0; }
-  td { border: 0; padding: 4px 0; }
-  td[data-label]::before { content: attr(data-label) ": "; color: var(--muted); font-size: 0.85rem; }
-  .num { text-align: left; }
-  .actions { flex-wrap: wrap; justify-content: flex-start; padding-top: 8px; }
-  .small.button, button.small { min-height: 44px; padding: 8px 16px; }
+  .card { padding: 24px 20px; border-radius: 12px; }
+  h1 { font-size: 1.5rem; }
+  .start .button, .actions .button { width: 100%; min-width: 0; }
+  table.preview { font-size: 1rem; }
+  .preview thead { display: none; }
+  table.preview, .preview tbody, .preview tr, .preview td { display: block; width: 100%; }
+  .preview tr { padding: 10px 0; border-bottom: 1px solid var(--border); }
+  .preview td { display: grid; grid-template-columns: 7rem minmax(0, 1fr); gap: 8px; padding: 2px 0; border: 0; overflow-wrap: anywhere; }
+  .preview td::before { content: attr(data-label); color: var(--muted); font-size: 0.8rem; padding-top: 2px; }
+  .preview td:empty { display: none; }
+  .preview td.date { white-space: normal; }
+  .site-footer a { display: inline-flex; align-items: center; min-height: 44px; }
 }
 `;
